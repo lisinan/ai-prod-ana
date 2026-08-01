@@ -3,8 +3,9 @@
 - 首次运行自动用内置种子库填充（保证离网可用）；
 - 在线时可用 /api/refresh 拉取真实行情与基本面并覆盖缓存：
     * A股  → tushare（daily 日线行情 + daily_basic 估值/市值 + fina_indicator 基本面），
-      需环境变量 TUSHARE_TOKEN；未配置则回退 yfinance 行情路径；
-    * 美股/港股 → yfinance（history 行情 + info 基本面）；
+      token 取自环境变量 TUSHARE_TOKEN 或项目根目录 .env（热读取，无需重启）；
+      未配置则回退 yfinance 行情路径；
+    * 美股/港股 → yfinance（history 行情 + info 基本面，带限流重试与提前中止守卫）；
 - 任何失败都优雅回退到已有缓存，保证「离网后可查看」。
 """
 import json
@@ -157,10 +158,32 @@ def _put(metrics, key, val, lo=None, hi=None, nd=1):
     return True
 
 
-def _init_tushare():
-    """惰性初始化 tushare pro 客户端：需环境变量 TUSHARE_TOKEN。
-    未安装 tushare / 未配置 token / 初始化失败均返回 None（A股 回退 yfinance 行情路径）。"""
+def _load_tushare_token(path=None):
+    """读取 tushare token（优先级：环境变量 > 项目根目录 .env 文件）。
+
+    .env 格式为 `TUSHARE_TOKEN=xxx` 一行（该文件已被 .gitignore，不会入库），
+    解决「服务启动时忘记 export 环境变量 → A股 静默回退 yfinance 被限流」的问题；
+    每次刷新即时读取，写入 .env 后无需重启服务即可生效。
+    """
     token = os.environ.get("TUSHARE_TOKEN")
+    if token:
+        return token.strip()
+    env_path = path or os.path.join(config.BASE_DIR, ".env")
+    try:
+        with open(env_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("TUSHARE_TOKEN="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return None
+
+
+def _init_tushare():
+    """惰性初始化 tushare pro 客户端：token 来自环境变量或 .env（见 _load_tushare_token）。
+    未安装 tushare / 无 token / 初始化失败均返回 None（A股 回退 yfinance 行情路径）。"""
+    token = _load_tushare_token()
     if not token:
         return None
     try:
@@ -173,6 +196,16 @@ def _init_tushare():
 
 # 轻微限速：3 个接口 × 约 40 家 A股，避免触发 tushare 频控（测试中可置 0）
 _TS_SLEEP = 0.2
+
+# yfinance 路径限流韧性（Yahoo 对高频请求返回 YFRateLimitError）：
+#  - _YF_SLEEP：每个标的之间的间隔，降低触发限流的概率；
+#  - _YF_RL_WAIT：命中限流后等待再重试一次（每个标的最多重试 1 次）；
+#  - _YF_RL_ABORT：连续限流达到该次数即提前中止本次刷新（剩余标的保留缓存，
+#    避免在全局限流时空耗数分钟并刷出几十条相同错误）。
+# 测试中均可置 0 / 调小。
+_YF_SLEEP = 1.0
+_YF_RL_WAIT = 15.0
+_YF_RL_ABORT = 5
 
 
 def _ts_code(ticker):
@@ -317,7 +350,8 @@ def refresh_live(conn, limit=None, timeout=12, yf=_UNSET, ts_pro=_UNSET):
         rows = sorted(rows, key=_comp_total, reverse=True)[:limit]
     updated, failed, skipped, fund_updated = 0, 0, 0, 0
     errors = []
-    for r in rows:
+    rl_streak = 0  # 连续 Yahoo 限流计数（成功即清零）
+    for idx, r in enumerate(rows):
         ticker = r["ticker"]
         market = r["market"]
         # 非交易标的（未上市公司）无法取得实时行情，直接跳过刷新：
@@ -331,75 +365,102 @@ def refresh_live(conn, limit=None, timeout=12, yf=_UNSET, ts_pro=_UNSET):
             continue
         metrics = json.loads(r["metrics_json"])
         new_source = r["data_source"]
-        try:
-            if market == "A股" and ts_pro is not None:
-                # ---- tushare 路径（A股）：行情 + 估值/市值 + 基本面 ----
-                closes = _ts_daily_closes(ts_pro, ticker)
-                fetched_price = False
-                if closes:
-                    price = closes[-1]
-                    prev_close = closes[-2] if len(closes) >= 2 else price
-                    _merge_market_metrics(metrics, price, prev_close, closes)
-                    fetched_price = True
-                fetched_cap = _ts_daily_basic(ts_pro, ticker, metrics)
-                if _ts_fina_indicator(ts_pro, ticker, metrics):
-                    fund_updated += 1
-                # 轻微限速：3 个接口 × 约 40 家 A股，避免触发 tushare 频控
-                time.sleep(_TS_SLEEP)
-                if not (fetched_price or fetched_cap):
-                    failed += 1
-                    errors.append(f"{ticker}: 未获取到有效行情数据")
-                    continue
-                new_source = f"{config.SOURCE_TUSHARE}({_ts_code(ticker)})"
-                updated += 1
-            else:
-                # ---- yfinance 路径（美股/港股；无 tushare 时的 A股 回退）----
-                if yf is None:
-                    raise RuntimeError("yfinance 未安装")
-                sym = _yf_symbol(ticker, market)
-                tk = yf.Ticker(sym)
-                # 行情历史（近1年，用于动量/分位/回撤）
-                fetched_price = False
-                hist = tk.history(period="1y", timeout=timeout)
-                price = prev_close = None
-                if hist is not None and not hist.empty:
-                    close = hist["Close"].dropna().tolist()
-                    if close:
-                        price = float(close[-1])
-                        prev_close = float(close[-2]) if len(close) >= 2 else price
-                        _merge_market_metrics(metrics, price, prev_close, close)
+        yf_path = not (market == "A股" and ts_pro is not None)
+        ok = False
+        retried = False
+        while True:
+            try:
+                if not yf_path:
+                    # ---- tushare 路径（A股）：行情 + 估值/市值 + 基本面 ----
+                    closes = _ts_daily_closes(ts_pro, ticker)
+                    fetched_price = False
+                    if closes:
+                        price = closes[-1]
+                        prev_close = closes[-2] if len(closes) >= 2 else price
+                        _merge_market_metrics(metrics, price, prev_close, closes)
                         fetched_price = True
-                # 市值（尽量取）；yfinance 按股票原生币种返回，统一换算为亿元人民币
-                fetched_cap = False
-                try:
-                    info = tk.fast_info
-                    mc = getattr(info, "market_cap", None)
-                    if mc:
-                        conv = convert_market_cap(mc, market)
-                        # 仅当换算结果为正时才覆盖：极小市值（< ~5千万元）四舍五入会得
-                        # 0.0 亿元，若直接写入会销毁种子库中的有效市值，造成「越刷新越空」。
-                        # conv>0 守卫确保零值/负值不回写，离网原缓存市值得以保留。
-                        if conv is not None and conv > 0:
-                            metrics["market_cap"] = conv
-                            fetched_cap = True
-                except Exception:
-                    pass
-                # 基本面（美股/港股）：PE/PB/PS、盈利、成长等；失败不影响行情记账
-                if market in ("美股", "港股") and _yf_fundamentals(tk, market, metrics):
-                    fund_updated += 1
-                # 既无价格序列、又无有效市值：视为「未刷新成功」，保留原缓存
-                # （含原 data_source 与 updated_at），不污染可追溯字段，计入失败项。
-                # 此前实现会把此类空数据行错误地标记为「来自 yfinance 并已更新」，
-                # 破坏「失败保留原缓存」契约与 data_source 可追溯性。
-                if not (fetched_price or fetched_cap):
-                    failed += 1
-                    errors.append(f"{ticker}: 未获取到有效行情数据")
+                    fetched_cap = _ts_daily_basic(ts_pro, ticker, metrics)
+                    if _ts_fina_indicator(ts_pro, ticker, metrics):
+                        fund_updated += 1
+                    # 轻微限速：3 个接口 × 约 40 家 A股，避免触发 tushare 频控
+                    time.sleep(_TS_SLEEP)
+                    if not (fetched_price or fetched_cap):
+                        failed += 1
+                        errors.append(f"{ticker}: 未获取到有效行情数据")
+                    else:
+                        new_source = f"{config.SOURCE_TUSHARE}({_ts_code(ticker)})"
+                        updated += 1
+                        ok = True
+                else:
+                    # ---- yfinance 路径（美股/港股；无 tushare 时的 A股 回退）----
+                    if yf is None:
+                        raise RuntimeError("yfinance 未安装")
+                    sym = _yf_symbol(ticker, market)
+                    tk = yf.Ticker(sym)
+                    # 行情历史（近1年，用于动量/分位/回撤）
+                    fetched_price = False
+                    hist = tk.history(period="1y", timeout=timeout)
+                    price = prev_close = None
+                    if hist is not None and not hist.empty:
+                        close = hist["Close"].dropna().tolist()
+                        if close:
+                            price = float(close[-1])
+                            prev_close = float(close[-2]) if len(close) >= 2 else price
+                            _merge_market_metrics(metrics, price, prev_close, close)
+                            fetched_price = True
+                    # 市值（尽量取）；yfinance 按股票原生币种返回，统一换算为亿元人民币
+                    fetched_cap = False
+                    try:
+                        info = tk.fast_info
+                        mc = getattr(info, "market_cap", None)
+                        if mc:
+                            conv = convert_market_cap(mc, market)
+                            # 仅当换算结果为正时才覆盖：极小市值（< ~5千万元）四舍五入会得
+                            # 0.0 亿元，若直接写入会销毁种子库中的有效市值，造成「越刷新越空」。
+                            # conv>0 守卫确保零值/负值不回写，离网原缓存市值得以保留。
+                            if conv is not None and conv > 0:
+                                metrics["market_cap"] = conv
+                                fetched_cap = True
+                    except Exception:
+                        pass
+                    # 基本面（美股/港股）：PE/PB/PS、盈利、成长等；失败不影响行情记账
+                    if market in ("美股", "港股") and _yf_fundamentals(tk, market, metrics):
+                        fund_updated += 1
+                    # 既无价格序列、又无有效市值：视为「未刷新成功」，保留原缓存
+                    # （含原 data_source 与 updated_at），不污染可追溯字段，计入失败项。
+                    # 此前实现会把此类空数据行错误地标记为「来自 yfinance 并已更新」，
+                    # 破坏「失败保留原缓存」契约与 data_source 可追溯性。
+                    if not (fetched_price or fetched_cap):
+                        failed += 1
+                        errors.append(f"{ticker}: 未获取到有效行情数据")
+                    else:
+                        new_source = f"{config.SOURCE_YFINANCE}({sym})"
+                        updated += 1
+                        ok = True
+                rl_streak = 0
+                break
+            except Exception as e:
+                # Yahoo 限流（YFRateLimitError）：等待后重试一次；仍限流则计失败并
+                # 累计连续限流数，达到 _YF_RL_ABORT 提前中止整轮刷新（见下方守卫）。
+                rate_limited = "RateLimit" in type(e).__name__
+                if rate_limited and yf_path and not retried:
+                    retried = True
+                    time.sleep(_YF_RL_WAIT)
                     continue
-                new_source = f"{config.SOURCE_YFINANCE}({sym})"
-                updated += 1
-        except Exception as e:
-            failed += 1
-            errors.append(f"{ticker}: {type(e).__name__}: {e}")
+                failed += 1
+                errors.append(f"{ticker}: {type(e).__name__}: {e}")
+                rl_streak = rl_streak + 1 if rate_limited else 0
+                break
+        if yf_path:
+            time.sleep(_YF_SLEEP)  # 标的间限速，降低 Yahoo 限流概率
+        if rl_streak >= _YF_RL_ABORT:
+            errors.append(
+                f"Yahoo 连续限流 {rl_streak} 次，提前中止本次刷新："
+                f"剩余 {len(rows) - idx - 1} 家未尝试（原缓存完整保留）；"
+                f"A股 建议配置 TUSHARE_TOKEN（环境变量或项目根目录 .env）走 tushare 数据源"
+            )
+            break
+        if not ok:
             continue
         # 重算评分并落库（仅对成功拉取到行情的公司）
         # 刷新后重算依赖「市值 / 负债率 / 回撤」的衍生维度，使 composite 的

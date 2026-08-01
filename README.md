@@ -49,9 +49,11 @@ python -m pytest backend/tests -q
 ```
 
 可选（在线刷新真实行情与基本面）：
-- **A股**：`pip install tushare`，并配置环境变量 `TUSHARE_TOKEN`（行情 + 估值 + 基本面全量刷新）；
-- **美股/港股**：`pip install yfinance`（行情 + info 基本面）；
-- 未配置时自动回退：A股 走 yfinance 行情路径，基本面保留种子值。
+- **A股**：`pip install tushare`，并配置 token（二选一，环境变量优先）：
+  - 环境变量 `TUSHARE_TOKEN`；
+  - 或在项目根目录新建 `.env` 文件写入 `TUSHARE_TOKEN=你的token`（已被 .gitignore，**刷新时热读取，无需重启服务**）；
+- **美股/港股**：`pip install yfinance`（行情 + info 基本面；带标的间限速、限流等待重试一次、连续限流 5 次提前中止的韧性守卫）；
+- 未配置 token 时自动回退：A股 走 yfinance 行情路径（Yahoo 对 A股 覆盖差且易限流，**建议配置 tushare token**），基本面保留种子值。
 
 ## 三、目录结构
 

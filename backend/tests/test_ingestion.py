@@ -543,3 +543,77 @@ def test_refresh_us_via_yfinance_info_updates_fundamentals():
         assert m["revenue"] == 14400.0
     finally:
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# token 加载（.env 兜底）与 yfinance 限流韧性
+# ---------------------------------------------------------------------------
+def test_load_tushare_token_env_takes_precedence(tmp_path, monkeypatch):
+    """环境变量优先于 .env 文件；无环境变量时回退 .env；均无时返回 None。"""
+    env_file = tmp_path / ".env"
+    env_file.write_text('# comment\nTUSHARE_TOKEN="file_token_123"\nOTHER=1\n', encoding="utf-8")
+    monkeypatch.setenv("TUSHARE_TOKEN", "env_token_abc")
+    assert ingestion._load_tushare_token(str(env_file)) == "env_token_abc"
+    monkeypatch.delenv("TUSHARE_TOKEN")
+    assert ingestion._load_tushare_token(str(env_file)) == "file_token_123"
+    assert ingestion._load_tushare_token(str(tmp_path / "不存在")) is None
+
+
+class YFRateLimitError(Exception):
+    """模拟 yfinance 的限流异常（类名含 RateLimit 即被识别，无需真导入 yfinance）。"""
+
+
+class _FlakyYF:
+    """前 fail_times 次 Ticker() 抛限流，之后正常（验证「限流后重试一次」）。"""
+
+    def __init__(self, mc, fail_times):
+        self._mc = mc
+        self.calls = 0
+        self._fail_times = fail_times
+
+    def Ticker(self, sym):
+        self.calls += 1
+        if self.calls <= self._fail_times:
+            raise YFRateLimitError("Too Many Requests")
+        return _FakeTicker(sym, self._mc)
+
+
+def test_refresh_rate_limit_retry_succeeds_after_backoff():
+    """限流命中后应等待重试一次：首次限流、重试成功的标的计入 updated 而非 failed。"""
+    conn = db.get_conn()
+    try:
+        db.init_db(conn)
+        autoupdate.init_settings(conn)
+        db.init_update_settings(conn)
+        ingestion.rebuild_from_seed(conn)
+        # 只刷 1 家；该家首次请求限流、重试成功
+        summary = ingestion.refresh_live(conn, yf=_FlakyYF(1e11, fail_times=1), ts_pro=None, limit=1)
+        assert summary["updated"] == 1, f"updated={summary['updated']} errors={summary['errors']}"
+        assert summary["failed"] == 0
+    finally:
+        conn.close()
+
+
+def test_refresh_aborts_after_consecutive_rate_limits():
+    """连续限流达到 _YF_RL_ABORT 即提前中止：不再空耗请求，剩余标的保留缓存，
+    且 errors 尾部带「提前中止」说明（指向 TUSHARE_TOKEN 配置建议）。"""
+    conn = db.get_conn()
+    old_abort = ingestion._YF_RL_ABORT
+    ingestion._YF_RL_ABORT = 3
+    try:
+        db.init_db(conn)
+        autoupdate.init_settings(conn)
+        db.init_update_settings(conn)
+        ingestion.rebuild_from_seed(conn)
+        stub = _FlakyYF(1e11, fail_times=10**9)  # 永远限流
+        summary = ingestion.refresh_live(conn, yf=stub, ts_pro=None)
+        # 每家首次限流 → 重试一次仍限流 → 计失败；连续 3 家后中止
+        assert summary["failed"] == 3, f"failed={summary['failed']}"
+        assert summary["updated"] == 0
+        assert stub.calls == 6  # 3 家 × (首试 + 重试)，第 4 家起不再请求
+        assert any("提前中止" in e and "TUSHARE_TOKEN" in e for e in summary["errors"])
+        # 未尝试的标的缓存完整（公司数不变）
+        assert db.count_companies(conn) == len(seed_data.build_seed())
+    finally:
+        ingestion._YF_RL_ABORT = old_abort
+        conn.close()

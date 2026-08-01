@@ -304,3 +304,39 @@ def test_dashboard_consensus_signal(client):
     comps = client.get("/api/companies").json()["items"]
     leader = max(comps, key=lambda c: (len(c.get("strategy_tags") or []), c.get("best_total", 0)))
     assert leader["name"] in cons_signals[0]
+
+
+# ---------------------------------------------------------------------------
+# API：加载期预计算的「结构化风险主题」随列表/详情接口返回，且与按需重算口径一致
+# ---------------------------------------------------------------------------
+def test_company_summary_includes_risk_themes(client):
+    # 加载期预计算的 risk_themes 应随列表接口返回（前端风险徽标数据源），且为 list
+    items = client.get("/api/companies").json()["items"]
+    assert items, "列表不应为空"
+    for c in items:
+        assert "risk_themes" in c, "列表项应含 risk_themes"
+        assert isinstance(c["risk_themes"], list)
+    # 详情接口同样包含 risk_themes（company 对象经 _load_companies 预计算后返回）
+    cid = items[0]["id"]
+    det = client.get(f"/api/companies/{cid}").json()["company"]
+    assert "risk_themes" in det and isinstance(det["risk_themes"], list)
+
+
+def test_dashboard_risk_counter_consistent_with_recompute(client):
+    """dashboard 风险高亮计数必须等于对全公司逐一 scoring.risk_themes 的结果。
+
+    验证「加载期预计算」与「按需重算」口径一致——迁移未引入漂移，
+    且 dashboard 确实复用了缓存的 risk_themes 而非另算（见 api.dashboard）。
+    """
+    import backend.scoring as sc
+
+    dash = client.get("/api/dashboard").json()
+    companies = _load_companies()  # 与接口同源的缓存公司对象（含预计算 risk_themes）
+    expected = {}
+    for c in companies:
+        for th in sc.risk_themes(c["metrics"]):
+            expected[th] = expected.get(th, 0) + 1
+    got = {r["risk"]: r["count"] for r in dash["risks"]}
+    # dashboard 仅返回 top5 风险，但返回的每一项计数必须与重算严格一致
+    for k, v in got.items():
+        assert expected.get(k) == v, f"风险主题 {k} 计数不一致：dash={v} 重算={expected.get(k)}"

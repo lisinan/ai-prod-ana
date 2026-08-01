@@ -562,5 +562,35 @@ def _run(tmp):
         shutil.rmtree(tmp25, ignore_errors=True)
 
 
+    print("== 26. 数据库 schema 自愈迁移（旧 app.db 缺列不崩）==")
+    # 本地优先 / 离网可看定位下，用户的 data/app.db 跨版本保留；旧库可能由
+    # 缺少后续新增列（如 tier3 / strategy_version）的后端创建，rebuild_from_seed
+    # 的 INSERT 会因「缺少列」崩溃。init_db 应在启动时对齐结构（缺列则 ALTER ADD），
+    # 让旧库自愈而非首启即崩。
+    conn26 = db.get_conn()
+    try:
+        # 模拟旧版本 companies 表（缺失 tier3 / strategy_version 等后续新增列）
+        conn26.execute("DROP TABLE IF EXISTS companies")
+        conn26.execute("""CREATE TABLE companies (
+            id TEXT PRIMARY KEY, ticker TEXT, name TEXT, market TEXT,
+            main_business TEXT, industry TEXT, market_cap REAL, ai_relevance REAL,
+            tier1 TEXT, tier2 TEXT, strategy_tags TEXT, metrics_json TEXT,
+            scores_json TEXT, data_source TEXT, updated_at TEXT)""")
+        conn26.commit()
+        db.init_db(conn26)  # 应自愈补齐缺失列（CREATE 已存在 → 仅 migrate 补列）
+        cols = {r["name"] for r in conn26.execute("PRAGMA table_info(companies)").fetchall()}
+        check("init_db 自愈补齐 tier3", "tier3" in cols,
+              f"cols={cols}")
+        check("init_db 自愈补齐 strategy_version", "strategy_version" in cols,
+              f"cols={cols}")
+        # 自愈后重建种子库不再因缺列崩溃，且公司数对齐种子构建
+        ingestion.rebuild_from_seed(conn26)
+        check("旧表自愈后 rebuild 成功",
+              db.count_companies(conn26) == len(seed_data.build_seed()),
+              f"db={db.count_companies(conn26)} seed={len(seed_data.build_seed())}")
+    finally:
+        db.close_conn(conn26)
+
+
 if __name__ == "__main__":
     sys.exit(main())

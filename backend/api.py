@@ -109,6 +109,10 @@ def _load_companies():
         # 前端渲染出 "undefined 策略共识"。在此「加载→缓存」处统一预计算一次，
         # 列表/详情/对比全部复用，单一事实来源、零重复。
         c["consensus"] = len(c.get("strategy_tags") or [])
+        # 结构化风险主题：基于指标阈值派生（与 scoring.risk_themes 单一来源一致），
+        # 在此「加载→缓存」处统一预计算一次，供 dashboard 风险高亮与前端复用，
+        # 避免每次请求对全公司列表逐一重算（与 best_total/consensus 同源、零重复）。
+        c["risk_themes"] = scoring.risk_themes(c["metrics"])
     with _CACHE_LOCK:
         # 二次检查：若并发请求已抢先填充，直接复用，避免重复写覆盖
         if cache["companies"] is not None and cache["epoch"] == epoch:
@@ -197,6 +201,9 @@ def _company_summary(c):
         # 共识度：被多少策略纳入推荐池（策略标签数），用于「多策略共识」排序/展示。
         # 复用「加载→缓存」阶段已预计算的 c["consensus"]（单一事实来源，避免重复计算）
         "consensus": c.get("consensus", len(c.get("strategy_tags") or [])),
+        # 结构化风险主题（加载期预计算，与 dashboard 风险高亮同源），前端可据此
+        # 在列表/详情渲染风险徽标，便于投研时快速识别组合层风险暴露。
+        "risk_themes": c.get("risk_themes", []),
         "data_source": c["data_source"],
         "updated_at": c["updated_at"],
     }
@@ -500,10 +507,11 @@ def dashboard():
     cons_n = len(cons.get("strategy_tags") or []) if cons else 0
     if cons and cons_n >= 4:
         signals.append(f"多策略共识：{cons['name']}（{cons_n}个策略共同推荐）")
-    # 风险高亮（鲁棒：基于指标阈值统计组合层风险主题，而非脆弱的字符串子串匹配）
+    # 风险高亮（鲁棒：基于指标阈值统计组合层风险主题，而非脆弱的字符串子串匹配）。
+    # 直接复用「加载→缓存」阶段已预计算的 c["risk_themes"]（单一事实来源，零重复重算）。
     risk_counter = {}
     for c in companies:
-        for th in scoring.risk_themes(c["metrics"]):
+        for th in c.get("risk_themes", []):
             risk_counter[th] = risk_counter.get(th, 0) + 1
     risks = sorted(risk_counter.items(), key=lambda x: x[1], reverse=True)[:5]
     updated = [c["updated_at"] for c in companies if c["updated_at"]]

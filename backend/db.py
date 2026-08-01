@@ -106,6 +106,39 @@ def close_conn(conn):
             pass
 
 
+# 期望的 companies 表结构（列名 → 类型）。用于「schema 自愈迁移」：
+# 用户本地的 data/app.db 由旧版本创建时可能缺少后续新增的列（如 tier3），
+# 若不补齐，rebuild_from_seed 的 INSERT 会因「缺少列」而崩溃、整套离线缓存失效。
+# 这里把期望列集中登记为单一事实来源，init_db 在每次启动时对齐（缺列则 ALTER ADD）。
+_COMPANY_COLUMNS = [
+    ("id", "TEXT"), ("ticker", "TEXT"), ("name", "TEXT"), ("market", "TEXT"),
+    ("main_business", "TEXT"), ("industry", "TEXT"), ("market_cap", "REAL"),
+    ("ai_relevance", "REAL"), ("tier1", "TEXT"), ("tier2", "TEXT"), ("tier3", "TEXT"),
+    ("strategy_tags", "TEXT"), ("metrics_json", "TEXT"), ("scores_json", "TEXT"),
+    ("data_source", "TEXT"), ("strategy_version", "TEXT"), ("updated_at", "TEXT"),
+]
+
+
+def migrate_company_schema(conn):
+    """对齐 companies 表结构到最新 schema：缺失列用 ALTER TABLE ADD COLUMN 补齐。
+
+    幂等：列已存在则跳过；仅在确有新增列时返回 True（调用方据此决定是否
+    bump epoch / 标记脏并 checkpoint）。设计意图（本地优先 / 离网可看）：
+    用户跨版本升级后端后，旧 app.db 仍能自愈而非首启即崩；写入路径
+    （rebuild_from_seed）依赖全部列存在，自愈后语义与全新库一致。
+    """
+    rows = conn.execute("PRAGMA table_info(companies)").fetchall()
+    existing = {r["name"] for r in rows}
+    added = False
+    for col, ctype in _COMPANY_COLUMNS:
+        if col not in existing:
+            # 新增列不得 NOT NULL（旧行无值会违约）；全部列在写入路径均有非空默认值，
+            # 缺省 NULL 仅影响尚未重写的旧行，下一次 rebuild/refresh 即被覆盖。
+            conn.execute(f"ALTER TABLE companies ADD COLUMN {col} {ctype}")
+            added = True
+    return added
+
+
 def init_db(conn=None):
     own = conn is None
     conn = conn or get_conn()
@@ -132,6 +165,9 @@ def init_db(conn=None):
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS idx_company_tier1 ON companies(tier1)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_company_market ON companies(market)")
+    # schema 自愈：补齐旧版本 app.db 缺失的列（见 migrate_company_schema）。
+    if migrate_company_schema(conn):
+        _mark_dirty(conn)
     conn.commit()
     _mark_dirty(conn)
     if own:

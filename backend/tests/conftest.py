@@ -25,3 +25,13 @@ config.DB_PATH = os.path.join(_TMP, "app.db")
 def _cleanup_tmp():
     yield
     shutil.rmtree(_TMP, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _no_rate_limit_sleeps():
+    """测试中关闭刷新的限速/退避等待（桩无网络，sleep 只会拖慢套件）。"""
+    from backend import ingestion
+    saved = (ingestion._TS_SLEEP, ingestion._YF_SLEEP, ingestion._YF_RL_WAIT)
+    ingestion._TS_SLEEP = ingestion._YF_SLEEP = ingestion._YF_RL_WAIT = 0
+    yield
+    ingestion._TS_SLEEP, ingestion._YF_SLEEP, ingestion._YF_RL_WAIT = saved

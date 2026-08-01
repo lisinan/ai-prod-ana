@@ -635,7 +635,9 @@ async function renderData() {
 
   $("#refresh").onclick = async () => {
     $("#refresh").disabled = true; toast("正在尝试在线刷新…");
-    try { const r = await api("/api/update/now", { method: "POST" }); ALL_COMPANIES = null; toast(`刷新完成：更新 ${r.updated} 家（含基本面 ${r.fund_updated ?? "-"} 家），失败 ${r.failed} 家`); }
+    try { const r = await api("/api/update/now", { method: "POST" }); ALL_COMPANIES = null;
+      const hint = (r.failed > 0 && r.errors && r.errors.length) ? `；首个错误：${String(r.errors[0]).slice(0, 60)}` : "";
+      toast(`刷新完成：更新 ${r.updated} 家（含基本面 ${r.fund_updated ?? "-"} 家），失败 ${r.failed} 家${hint}`); }
     catch (e) { toast("刷新失败（可能离线），已保留缓存"); }
     finally { $("#refresh").disabled = false; try { const s = await api("/api/update/status"); paintStatus(s); } catch (e2) {} }
   };
