@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI 产业链投研系统</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <script src="/echarts.min.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">AI</span>
+      <div>
+        <div class="brand-title">AI 产业链投研系统</div>
+        <div class="brand-sub">主题投研工作台 · 本地优先 · 离线可查</div>
+      </div>
+    </div>
+    <nav id="nav">
+      <a href="#/dashboard" data-route="dashboard">首页</a>
+      <a href="#/chain" data-route="chain">产业链图谱</a>
+      <a href="#/recommendations" data-route="recommendations">推荐榜单</a>
+      <a href="#/compare" data-route="compare">对比分析</a>
+      <a href="#/strategy" data-route="strategy">策略说明</a>
+      <a href="#/data" data-route="data">数据中心</a>
+    </nav>
+    <div id="meta-pill" class="meta-pill">加载中…</div>
+  </header>
+
+  <main id="app" class="app"></main>
+
+  <footer class="footer">
+    <span>数据来源于内置种子库 / yfinance / AkShare（离网读缓存）；评分方法可解释、可追溯。</span>
+    <span id="ver"></span>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>
