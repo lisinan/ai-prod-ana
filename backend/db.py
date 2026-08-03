@@ -3,7 +3,15 @@ import sqlite3
 import os
 import json
 import threading
+from datetime import datetime, timezone, timedelta
 from . import config
+
+# 北京时间戳（供 watchlist.added_at 等本地展示时间统一口径，与 common.beijing_now 一致）
+_BEIJING = timezone(timedelta(hours=8))
+
+
+def _now_ts():
+    return datetime.now(_BEIJING).strftime("%Y-%m-%d %H:%M")
 
 # 数据版本号（epoch）：任何写操作（upsert / 重建 / 重置）都会使其自增，
 # 上层（api 层）据此判断内存缓存是否需要失效，避免对只读请求重复读库 + 解析 JSON。
@@ -163,11 +171,27 @@ def init_db(conn=None):
         updated_at      TEXT
     )
     """)
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_company_tier1 ON companies(tier1)")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_company_market ON companies(market)")
     # schema 自愈：补齐旧版本 app.db 缺失的列（见 migrate_company_schema）。
+    # 必须在建索引之前：旧库可能缺 tier3 等后续新增列，先 ALTER ADD 补齐，
+    # 否则下方 CREATE INDEX ON companies(tier3) 会因「列不存在」直接崩。
     if migrate_company_schema(conn):
         _mark_dirty(conn)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_company_tier1 ON companies(tier1)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_company_market ON companies(market)")
+    # tier2 / tier3 高频过滤索引：rank_companies / chain_tree / chain_node 均按二级/
+    # 三级环节裁剪候选集，当前 52 行无感，扩张到数百~上千家时全表扫描会变慢；
+    # 建索引成本极低且 CREATE INDEX IF NOT EXISTS 幂等，新旧库启动即对齐。
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_company_tier2 ON companies(tier2)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_company_tier3 ON companies(tier3)")
+    # 辅助表（价格历史 / 评分历史 / 自选股）：CREATE IF NOT EXISTS 幂等，旧库启动即创建
+    init_history_tables(conn)
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS watchlist (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        company_id  TEXT UNIQUE NOT NULL,
+        added_at    TEXT,
+        note        TEXT
+    )""")
     conn.commit()
     _mark_dirty(conn)
     if own:
@@ -270,3 +294,139 @@ def set_running(conn, running):
     conn.execute("UPDATE update_settings SET running=? WHERE id=1", (int(running),))
     _mark_dirty(conn)
     conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# 价格历史（个股 K线 / 走势图）
+#
+# 在线刷新时把近 1 年收盘价序列落库；种子构建时合成与回撤/动量自洽的序列。
+# 写入走 _mark_dirty（写后 checkpoint），不 bump_data_epoch——价格历史不进
+# _COMPANY_CACHE（按公司 id 单独查），无需触发公司列表缓存失效。
+# ---------------------------------------------------------------------------
+def init_history_tables(conn):
+    """建价格历史 / 评分历史表（幂等，新旧库启动即对齐）。"""
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS price_history (
+        company_id  TEXT NOT NULL,
+        date        TEXT NOT NULL,
+        close       REAL,
+        PRIMARY KEY (company_id, date)
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_price_hist_cid ON price_history(company_id)")
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS scores_history (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        company_id      TEXT NOT NULL,
+        strategy        TEXT NOT NULL,
+        total           REAL,
+        subscores_json  TEXT,
+        updated_at      TEXT,
+        data_source     TEXT
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_scores_hist_cid ON scores_history(company_id, strategy)")
+
+
+def save_price_history(conn, company_id, series):
+    """覆盖式写入某公司近期收盘价序列 series=[(date, close), ...]。
+
+    用 INSERT OR REPLACE 按 (company_id, date) 去重覆盖：同一交易日多次刷新
+    只保留最新值，避免重复刷新累积重复行；历史区间重叠时也安全合入。
+    """
+    if not series:
+        return
+    conn.executemany(
+        "INSERT OR REPLACE INTO price_history (company_id, date, close) VALUES (?,?,?)",
+        [(company_id, d, c) for d, c in series],
+    )
+    _mark_dirty(conn)
+
+
+def get_price_history(conn, company_id):
+    rows = conn.execute(
+        "SELECT date, close FROM price_history WHERE company_id=? ORDER BY date",
+        (company_id,),
+    ).fetchall()
+    return [{"date": r["date"], "close": r["close"]} for r in rows]
+
+
+def clear_price_history(conn, company_id=None):
+    if company_id:
+        conn.execute("DELETE FROM price_history WHERE company_id=?", (company_id,))
+    else:
+        conn.execute("DELETE FROM price_history")
+    _mark_dirty(conn)
+
+
+def append_score_history(conn, company_id, scores, updated_at, data_source):
+    """追加某公司 5 策略评分快照（每次刷新 / 种子构建各一条，用于趋势线）。
+
+    追加而非覆盖：评分历史本就是「随时间变化」的序列，每次刷新都是新时点。
+    不做去重——同一时点重复刷新会产生重复快照，属可接受噪声（前端趋势线按
+    updated_at 聚合）；若未来需要精确去重，可在 (company_id, strategy, updated_at) 建唯一索引。
+    """
+    for k, v in scores.items():
+        conn.execute(
+            "INSERT INTO scores_history (company_id, strategy, total, subscores_json, updated_at, data_source) "
+            "VALUES (?,?,?,?,?,?)",
+            (company_id, k, v.get("total"),
+             json.dumps(v.get("subscores", {}), ensure_ascii=False),
+             updated_at, data_source),
+        )
+    _mark_dirty(conn)
+
+
+def get_score_history(conn, company_id):
+    rows = conn.execute(
+        "SELECT strategy, total, subscores_json, updated_at, data_source "
+        "FROM scores_history WHERE company_id=? ORDER BY id",
+        (company_id,),
+    ).fetchall()
+    out = []
+    for r in rows:
+        out.append({
+            "strategy": r["strategy"], "total": r["total"],
+            "subscores": json.loads(r["subscores_json"]) if r["subscores_json"] else {},
+            "updated_at": r["updated_at"], "data_source": r["data_source"],
+        })
+    return out
+
+
+def clear_score_history(conn, company_id=None):
+    if company_id:
+        conn.execute("DELETE FROM scores_history WHERE company_id=?", (company_id,))
+    else:
+        conn.execute("DELETE FROM scores_history")
+    _mark_dirty(conn)
+
+
+# ---------------------------------------------------------------------------
+# 自选股（用户关注列表，跨刷新 / 重启持久化；reset 不清空——关注的是公司本身）
+# ---------------------------------------------------------------------------
+def list_watchlist(conn):
+    rows = conn.execute(
+        "SELECT company_id, added_at, note FROM watchlist ORDER BY id"
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_watchlist(conn, company_id, note=""):
+    """INSERT OR IGNORE：已存在不报错；返回是否真正新增（用于前端 toast 区分）。"""
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO watchlist (company_id, added_at, note) VALUES (?,?,?)",
+        (company_id, _now_ts(), note),
+    )
+    _mark_dirty(conn)
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def remove_watchlist(conn, company_id):
+    cur = conn.execute("DELETE FROM watchlist WHERE company_id=?", (company_id,))
+    _mark_dirty(conn)
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def is_in_watchlist(conn, company_id):
+    row = conn.execute("SELECT 1 FROM watchlist WHERE company_id=?", (company_id,)).fetchone()
+    return row is not None

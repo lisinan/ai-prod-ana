@@ -7,6 +7,7 @@
 - 所有数字均为样本值，仅供方法演示，不构成投资建议。
 """
 import hashlib
+from datetime import datetime, timedelta
 from . import scoring
 from . import config
 from . import models
@@ -234,6 +235,44 @@ def build_metrics(rec):
     # market_cap / max_drawdown_12m，使评分维度反映最新基本面（见 _recompute_derived）。
     _recompute_derived(m, t)
     return m
+
+
+def synth_price_series(metrics, ticker, n=60):
+    """合成近 n 个交易日的收盘价序列（离网 K线/走势图用）。
+
+    与 metrics 自洽（可追溯）：
+    - 末点 = 当前 price；price=None（未上市）返回空序列（无实时行情，不发图）；
+    - 走势反映 max_drawdown_12m（12 月内有个低谷）与 momentum_3m（近 3 月动量）；
+    - 加基于 ticker 的确定性扰动（_jitter），保证可复现。
+    仅用于离网演示，不构成任何行情判断。
+    """
+    price = metrics.get("price")
+    if not isinstance(price, (int, float)) or price is None or price <= 0:
+        return []
+    dd = float(metrics.get("max_drawdown_12m", 20) or 20)
+    mom = float(metrics.get("momentum_3m", 0) or 0)
+    n = max(10, int(n))
+    # 12 月前起点：整体仍处上行区间，略低于当前
+    start = price * (1 - dd * 0.3 / 100)
+    # 中段低谷：12 月最大回撇对应的低点
+    trough = price / (1 + max(dd, 1) / 100)
+    # 近 3 月起点：3 月动量反推（动量为正 → 3 月前更低 → 上行）
+    m3 = price / (1 + mom / 100) if (1 + mom / 100) > 0.5 else price * 0.9
+    base = datetime.now()
+    out = []
+    for i in range(n):
+        t = i / (n - 1)
+        if t < 0.5:
+            v = start + (trough - start) * (t / 0.5)
+        elif t < 0.75:
+            v = trough + (m3 - trough) * ((t - 0.5) / 0.25)
+        else:
+            v = m3 + (price - m3) * ((t - 0.75) / 0.25)
+        # 确定性扰动（可复现），幅度约 ±2%
+        v += _jitter(ticker, f"px{i}", span=2) * v / 100
+        d = (base - timedelta(days=n - 1 - i)).strftime("%Y-%m-%d")
+        out.append((d, round(max(v, 0.01), 2)))
+    return out
 
 
 def build_seed():

@@ -66,14 +66,21 @@ def init_if_empty(conn):
 def rebuild_from_seed(conn):
     """用内置种子库重建（离线安全）。
 
-    先清空 companies 表再插入，保证「重置」是完整重建而非叠加——
-    否则种子库调整（如公司 id/ticker 变更、移除条目）会在表中留下
-    孤儿旧行，导致公司数虚高、排名出现重复/失效标的。
+    先清空 companies + 价格历史 + 评分历史三表再插入，保证「重置」是完整重建而非叠加——
+    否则种子库调整（如公司 id/ticker 变更、移除条目）会在表中留下孤儿旧行，导致公司数
+    虚高、排名出现重复/失效标的；同时清空 history 表避免孤儿价格/评分序列指向已不存在的公司。
+    （watchlist 是用户数据，reset 不清空——关注的「公司本身」仍在，仅行情回到种子值。）
+    重建时为每家公司写入合成价格序列 + 评分初始快照，保证离网即可查 K线与评分趋势起点。
     """
     conn.execute("DELETE FROM companies")
+    db.clear_price_history(conn)
+    db.clear_score_history(conn)
     seed = seed_data.build_seed()
     for rec in seed:
         _upsert(conn, rec)
+        db.save_price_history(conn, rec["id"],
+                              seed_data.synth_price_series(rec["metrics"], rec["ticker"]))
+        db.append_score_history(conn, rec["id"], rec["scores"], rec["updated_at"], rec["data_source"])
     conn.commit()
 
 
@@ -132,6 +139,18 @@ def _merge_market_metrics(metrics, price, prev_close, hist_close):
         peak = max(hist_close)
         metrics["max_drawdown_12m"] = round((peak - last) / peak * 100, 1)
         metrics["max_drawdown_3m"] = round(metrics["max_drawdown_12m"] * 0.55, 1)
+
+
+def _fallback_date_pairs(close_list):
+    """桩 / 无日期序列兜底：从今天往前推生成 (YYYY-MM-DD, close)。
+
+    真实 yfinance 的 history 带 DatetimeIndex；测试桩（_FakeHist）可能无 index
+    或只返回纯价格序列。此处用日历日倒推生成日期，足够画走势图/K线（仅演示用途）。
+    """
+    days = len(close_list)
+    base = datetime.now()
+    return [((base - timedelta(days=days - 1 - i)).strftime("%Y-%m-%d"), c)
+            for i, c in enumerate(close_list)]
 
 
 # ---------------------------------------------------------------------------
@@ -214,15 +233,24 @@ def _ts_code(ticker):
 
 
 def _ts_daily_closes(pro, ticker, days=400):
-    """tushare daily：取近约 1 年收盘价（升序），供价格/涨跌/动量/分位/回撤派生。"""
+    """tushare daily：取近约 1 年收盘价（升序，附交易日）。
+
+    返回 [(date, close), ...]（date 为 YYYY-MM-DD），供价格/涨跌/动量/分位/回撤派生，
+    并持久化到 price_history 供个股 K线。无数据返回 None。
+    """
     end = datetime.now().strftime("%Y%m%d")
     start = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
     df = pro.daily(ts_code=_ts_code(ticker), start_date=start, end_date=end)
     if df is None or df.empty:
         return None
     df = df.sort_values("trade_date")
+    dates = [str(d) for d in df["trade_date"].tolist()]
     closes = [float(x) for x in df["close"].tolist()]
-    return closes or None
+    out = []
+    for d, c in zip(dates, closes):
+        d = f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 else d  # YYYYMMDD → YYYY-MM-DD
+        out.append((d, c))
+    return out or None
 
 
 def _ts_daily_basic(pro, ticker, metrics):
@@ -368,17 +396,20 @@ def refresh_live(conn, limit=None, timeout=12, yf=_UNSET, ts_pro=_UNSET):
         yf_path = not (market == "A股" and ts_pro is not None)
         ok = False
         retried = False
+        price_pairs = []  # 收集 (date, close) 用于 price_history（K线），离线/失败时留空
         while True:
             try:
                 if not yf_path:
                     # ---- tushare 路径（A股）：行情 + 估值/市值 + 基本面 ----
-                    closes = _ts_daily_closes(ts_pro, ticker)
+                    pairs = _ts_daily_closes(ts_pro, ticker)
+                    closes = [c for _, c in pairs] if pairs else None
                     fetched_price = False
                     if closes:
                         price = closes[-1]
                         prev_close = closes[-2] if len(closes) >= 2 else price
                         _merge_market_metrics(metrics, price, prev_close, closes)
                         fetched_price = True
+                        price_pairs = pairs  # 收集用于 price_history（K线）
                     fetched_cap = _ts_daily_basic(ts_pro, ticker, metrics)
                     if _ts_fina_indicator(ts_pro, ticker, metrics):
                         fund_updated += 1
@@ -397,17 +428,27 @@ def refresh_live(conn, limit=None, timeout=12, yf=_UNSET, ts_pro=_UNSET):
                         raise RuntimeError("yfinance 未安装")
                     sym = _yf_symbol(ticker, market)
                     tk = yf.Ticker(sym)
-                    # 行情历史（近1年，用于动量/分位/回撤）
+                    # 行情历史（近1年，用于动量/分位/回撤 + price_history K线）
                     fetched_price = False
                     hist = tk.history(period="1y", timeout=timeout)
                     price = prev_close = None
                     if hist is not None and not hist.empty:
-                        close = hist["Close"].dropna().tolist()
+                        close = [float(x) for x in hist["Close"].dropna().tolist()]
                         if close:
-                            price = float(close[-1])
-                            prev_close = float(close[-2]) if len(close) >= 2 else price
+                            price = close[-1]
+                            prev_close = close[-2] if len(close) >= 2 else price
                             _merge_market_metrics(metrics, price, prev_close, close)
                             fetched_price = True
+                            # 收集 (date, close) 用于 price_history：真实 yfinance 带
+                            # DatetimeIndex；测试桩可能无 index，用从今日倒推的日历日兜底。
+                            try:
+                                dates = [d.strftime("%Y-%m-%d") for d in hist.index]
+                            except Exception:
+                                dates = None
+                            if dates and len(dates) == len(close):
+                                price_pairs = list(zip(dates, close))
+                            else:
+                                price_pairs = _fallback_date_pairs(close)
                     # 市值（尽量取）；yfinance 按股票原生币种返回，统一换算为亿元人民币
                     fetched_cap = False
                     try:
@@ -480,6 +521,12 @@ def refresh_live(conn, limit=None, timeout=12, yf=_UNSET, ts_pro=_UNSET):
             "data_source": new_source, "strategy_version": config.STRATEGY_VERSION,
             "updated_at": beijing_now(),
         })
+        # 价格序列落库（个股 K线/走势图）：仅有收盘价序列时写；未上市/失败无序列则跳过，
+        # 保持「无实时行情不发图」与 price=null 一致。
+        if price_pairs:
+            db.save_price_history(conn, r["id"], price_pairs)
+        # 评分历史追加快照（趋势线）：本次刷新即一个新时点，重算后的 scores 全量留存。
+        db.append_score_history(conn, r["id"], scores, beijing_now(), new_source)
     conn.commit()
     return {"updated": updated, "failed": failed, "skipped": skipped,
             "fund_updated": fund_updated, "errors": errors[:10],

@@ -21,6 +21,8 @@
       <a href="#/chain" data-route="chain">产业链图谱</a>
       <a href="#/recommendations" data-route="recommendations">推荐榜单</a>
       <a href="#/compare" data-route="compare">对比分析</a>
+      <a href="#/watchlist" data-route="watchlist">自选股</a>
+      <a href="#/lab" data-route="lab">策略实验室</a>
       <a href="#/strategy" data-route="strategy">策略说明</a>
       <a href="#/data" data-route="data">数据中心</a>
     </nav>
@@ -29,8 +31,11 @@
 
   <main id="app" class="app"></main>
 
+  <!-- 跨页面浮动对比车：localStorage 持久化，底栏常驻 -->
+  <div id="cmpBar" class="cmp-bar"><span style="font-size:12px;color:#9aa7bd">对比车</span><div class="chips" id="cmpBarChips"></div><button class="btn primary" onclick="location.hash='#/compare'" style="padding:5px 12px;font-size:12px">对比 →</button></div>
+
   <footer class="footer">
-    <span>数据来源于内置种子库 / yfinance / AkShare（离网读缓存）；评分方法可解释、可追溯。</span>
+    <span>数据来源于内置种子库 / yfinance / tushare（离网读缓存）；评分方法可解释、可追溯。</span>
     <span id="ver"></span>
   </footer>
 

@@ -35,3 +35,19 @@ def _no_rate_limit_sleeps():
     ingestion._TS_SLEEP = ingestion._YF_SLEEP = ingestion._YF_RL_WAIT = 0
     yield
     ingestion._TS_SLEEP, ingestion._YF_SLEEP, ingestion._YF_RL_WAIT = saved
+
+
+@pytest.fixture(autouse=True)
+def _isolate_tushare_token(monkeypatch):
+    """测试离线隔离：禁止 _init_tushare 读取真实 TUSHARE_TOKEN（环境变量 /.env）。
+
+    背景：refresh_live 的 ts_pro 参数「省略」时会惰性调 _init_tushare() 初始化真实
+    tushare 客户端；若开发机配了 .env 里的真实 token，省略 ts_pro 的用例会触发真实
+    联网（覆盖种子市值、限流），使「离线守卫」类断言集体失败且测试不可复现。
+    这里把 _init_tushare patch 成返回 None，使「省略 ts_pro」等价于「未配置 token →
+    A股回退 yfinance 路径」，与测试注入的 yf 桩路径一致；显式传 ts_pro 桩的用例
+    （test_refresh_a_share_via_tushare_*）不受影响（ts_pro 非 _UNSET 时不调本函数），
+    直接测 _load_tushare_token 的用例也不受影响。
+    """
+    from backend import ingestion
+    monkeypatch.setattr(ingestion, "_init_tushare", lambda: None)

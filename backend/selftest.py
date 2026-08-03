@@ -31,6 +31,12 @@ def main():
     tmp = tempfile.mkdtemp(prefix="ai_selftest_")
     config.DATA_DIR = tmp
     config.DB_PATH = os.path.join(tmp, "app.db")
+    # 离线隔离：禁止 _init_tushare 读取真实 TUSHARE_TOKEN（开发机 .env 里的真实 token
+    # 会使「省略 ts_pro」的刷新用例触发真实联网，覆盖种子市值、限流，导致 selftest
+    # 不可复现地失败）。等价于「未配置 token → A股回退 yfinance 路径」，与各用例注入
+    # 的 yf 桩路径一致；第 15/20 节额外显式传 ts_pro=None 作双保险。
+    from . import ingestion as _ing
+    _ing._init_tushare = lambda: None
     try:
         _run(tmp)
     finally:
@@ -209,7 +215,7 @@ def _run(tmp):
         n0 = db.count_companies(conn)
         # 注入 yf=None 强制走离线分支：无论是否安装 yfinance / 是否联网，
         # refresh_live 都应优雅返回、不抛异常、不破坏缓存（确定且快速，不触发网络）。
-        summary = ingestion.refresh_live(conn, yf=None)
+        summary = ingestion.refresh_live(conn, yf=None, ts_pro=None)
         check("离线刷新返回有效摘要(dict)",
               isinstance(summary, dict) and "updated" in summary and "failed" in summary,
               f"summary={summary}")
@@ -442,7 +448,7 @@ def _run(tmp):
         ingestion.rebuild_from_seed(conn)
         seed_n = len(seed_data.build_seed())
         # 用极小市值桩 yf 刷新：价格类指标可更新，但市值应保留种子有效值
-        ingestion.refresh_live(conn, yf=_FakeYF20(500_000))
+        ingestion.refresh_live(conn, yf=_FakeYF20(500_000), ts_pro=None)
         n1 = db.count_companies(conn)
         check("零值市值刷新后公司数不变", n1 == seed_n, f"before={seed_n} after={n1}")
         for c in seed:
@@ -590,6 +596,78 @@ def _run(tmp):
               f"db={db.count_companies(conn26)} seed={len(seed_data.build_seed())}")
     finally:
         db.close_conn(conn26)
+
+    print("== 27. 价格历史（个股 K线/走势图）==")
+    # 种子构建后每家上市公司应有合成收盘价序列；未上市为空；rebuild 清空重建不残留
+    conn = db.get_conn()
+    try:
+        ingestion.rebuild_from_seed(conn)
+        nvda = db.get_price_history(conn, "NVDA")
+        check("上市(NVDA)有价格序列", len(nvda) > 0, f"n={len(nvda)}")
+        check("价格序列升序", len(nvda) < 2 or nvda[0]["date"] <= nvda[-1]["date"])
+        kimi = db.get_price_history(conn, "Moonshot")
+        check("未上市(Moonshot)无价格序列", len(kimi) == 0, f"n={len(kimi)}")
+        n_before = len(nvda)
+        ingestion.rebuild_from_seed(conn)
+        check("rebuild 后价格序列重建(不累积)", len(db.get_price_history(conn, "NVDA")) == n_before)
+    finally:
+        db.close_conn(conn)
+
+    print("== 28. 评分历史（趋势线）==")
+    conn = db.get_conn()
+    try:
+        ingestion.rebuild_from_seed(conn)
+        sh = db.get_score_history(conn, "NVDA")
+        check("种子评分历史含 5 策略快照", len(sh) == 5, f"n={len(sh)}")
+        check("策略集一致", {x["strategy"] for x in sh} == set(models.STRATEGY_KEYS))
+        ingestion.rebuild_from_seed(conn)
+        check("rebuild 后评分历史重建(不累积)", len(db.get_score_history(conn, "NVDA")) == 5)
+    finally:
+        db.close_conn(conn)
+
+    print("== 29. 自选股 CRUD（reset 不清空）==")
+    conn = db.get_conn()
+    try:
+        ingestion.rebuild_from_seed(conn)
+        check("添加自选", db.add_watchlist(conn, "NVDA") is True)
+        check("重复添加返回 False", db.add_watchlist(conn, "NVDA") is False)
+        check("is_in_watchlist 命中", db.is_in_watchlist(conn, "NVDA") is True)
+        check("移除自选", db.remove_watchlist(conn, "NVDA") is True)
+        check("移除后 is_in 为 False", db.is_in_watchlist(conn, "NVDA") is False)
+        # reset（rebuild）不清空 watchlist——关注的是「公司本身」
+        db.add_watchlist(conn, "688012")
+        ingestion.rebuild_from_seed(conn)
+        check("rebuild(reset) 不清空 watchlist", db.is_in_watchlist(conn, "688012") is True)
+        db.remove_watchlist(conn, "688012")  # 清理
+    finally:
+        db.close_conn(conn)
+
+    print("== 30. 策略实验室（自定义权重重排，不入主库）==")
+    seed = seed_data.build_seed()
+    c = next(x for x in seed if x["id"] == "NVDA")
+    subs = c["scores"]["composite"]["subscores"]
+    orig = c["scores"]["composite"]["total"]
+    # growth=100：仅按 growth 维度加权，total 应严格等于 growth subsscore
+    w = {k: (100 if k == "growth" else 0) for k in models.STRATEGIES["composite"]["weights"]}
+    custom_total = round(sum(subs.get(d, 50.0) * w[d] for d in w) / sum(w.values()), 1)
+    check("自定义权重重算 total 有限", 0 <= custom_total <= 100, f"t={custom_total}")
+    check("仅 growth 维度 total == growth subsscore", custom_total == subs["growth"],
+          f"t={custom_total} growth={subs['growth']}")
+    check("主库 scores 未被污染(原值不变)", c["scores"]["composite"]["total"] == orig)
+
+    print("== 31. 卡胖子传导链路 ==")
+    from fastapi.testclient import TestClient
+    from backend.api import app
+    with TestClient(app) as tc:
+        r = tc.get("/api/chain/propagation", params={"tier2": "算力芯片"})
+        check("上游算力芯片传导 200", r.status_code == 200)
+        j = r.json()
+        check("上游传导有目标", j["count"] > 0, f"n={j['count']}")
+        check("目标均为更下游环节", all(t["tier1"] in ("中游", "下游") for t in j["targets"]))
+        r = tc.get("/api/chain/propagation", params={"tier2": "AI终端"})
+        check("下游末端无传导目标", r.json()["count"] == 0, f"n={r.json()['count']}")
+        r = tc.get("/api/chain/propagation", params={"tier2": "不存在环节"})
+        check("非法 tier2 返回 400", r.status_code == 400)
 
 
 if __name__ == "__main__":

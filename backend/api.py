@@ -524,6 +524,187 @@ def dashboard():
     }
 
 
+# ---------------------------------------------------------------------------
+# 个股价格序列（K线/走势图）与评分历史（趋势线）
+# ---------------------------------------------------------------------------
+@app.get("/api/companies/{cid}/prices")
+def company_prices(cid: str):
+    """个股收盘价序列（K线/走势图）。未上市公司返回空（与 price=null 一致）。"""
+    conn = _conn()
+    try:
+        if not db.get_by_id(conn, cid):
+            return JSONResponse(status_code=404, content={"error": "未找到该公司"})
+        items = db.get_price_history(conn, cid)
+    finally:
+        db.close_conn(conn)
+    return {"company_id": cid, "count": len(items), "items": items}
+
+
+@app.get("/api/companies/{cid}/score-history")
+def company_score_history(cid: str):
+    """个股 5 策略评分历史快照（趋势线）。每次刷新/种子构建各一条时点。"""
+    conn = _conn()
+    try:
+        if not db.get_by_id(conn, cid):
+            return JSONResponse(status_code=404, content={"error": "未找到该公司"})
+        items = db.get_score_history(conn, cid)
+    finally:
+        db.close_conn(conn)
+    return {"company_id": cid, "count": len(items), "items": items}
+
+
+# ---------------------------------------------------------------------------
+# 自选股（用户关注列表，跨刷新/重启持久化；reset 不清空）
+# ---------------------------------------------------------------------------
+@app.get("/api/watchlist")
+def watchlist():
+    companies = _load_companies()
+    conn = _conn()
+    try:
+        rows = db.list_watchlist(conn)
+    finally:
+        db.close_conn(conn)
+    # 复用 id 索引定位关注公司，拼出 summary（含添加时间）；已不在库的公司跳过
+    out = []
+    for w in rows:
+        c = _COMPANY_BY_ID.get(w["company_id"])
+        if not c:
+            continue
+        s = _company_summary(c)
+        s["best_total"] = c.get("best_total", 0)
+        s["best_level"] = c.get("best_level", "谨慎")
+        s["added_at"] = w["added_at"]
+        s["note"] = w["note"]
+        out.append(s)
+    return {"count": len(out), "items": out}
+
+
+@app.post("/api/watchlist/{cid}")
+def watchlist_add(cid: str, payload: dict = None):
+    companies = _load_companies()
+    if cid not in _COMPANY_BY_ID:
+        return JSONResponse(status_code=404, content={"error": "未找到该公司", "valid_hint": "可用 /api/companies 查询有效 id"})
+    note = (payload or {}).get("note", "")
+    conn = _conn()
+    try:
+        added = db.add_watchlist(conn, cid, note=note)
+    finally:
+        db.close_conn(conn)
+    return {"ok": True, "added": added, "company_id": cid}
+
+
+@app.delete("/api/watchlist/{cid}")
+def watchlist_remove(cid: str):
+    conn = _conn()
+    try:
+        removed = db.remove_watchlist(conn, cid)
+    finally:
+        db.close_conn(conn)
+    return {"ok": True, "removed": removed, "company_id": cid}
+
+
+# ---------------------------------------------------------------------------
+# 策略实验室：用自定义权重对现有 subscores 重新加权排序（不入主库，仅交互推演）
+# ---------------------------------------------------------------------------
+@app.post("/api/score-lab")
+async def score_lab(payload: dict = None):
+    """用自定义权重重排某策略榜单。
+
+    body: {strategy: "composite", weights: {dim: w, ...}, ids?: [...], limit?: N}
+    - strategy 默认 composite；weights 为该策略维度的自定义权重（不必合计 100，
+      按实际和归一，与 scoring.compute_total 一致）；
+    - ids 省略则对全部公司排序；limit 截断前 N；
+    - 只对已存的 subscores 重新加权，不重算 dims（dims 不随权重变化），不入库、
+      不改 strategy_tags，仅返回推演结果，保证可追溯（主榜单不受污染）。
+    """
+    payload = payload or {}
+    sk = payload.get("strategy", "composite")
+    if sk not in models.STRATEGY_KEYS:
+        return JSONResponse(status_code=400, content={"error": f"未知策略：{sk}", "valid": models.STRATEGY_KEYS})
+    weights = payload.get("weights") or {}
+    valid_dims = models.STRATEGIES[sk]["weights"]
+    # 只接受该策略已有维度；未提供的维度默认权重 0（即该维度不参与本次推演）
+    custom = {d: float(weights.get(d, 0) or 0) for d in valid_dims}
+    wsum = sum(custom.values())
+    companies = _load_companies()
+    ids = payload.get("ids") or None
+    limit = payload.get("limit")
+    recs = []
+    for c in companies:
+        if ids and c["id"] not in set(ids):
+            continue
+        s = (c.get("scores") or {}).get(sk)
+        if not s:
+            continue
+        subs = s.get("subscores", {})
+        # 按自定义权重加权（wsum 为 0 时回落中性 50，避免除零）
+        total = round(sum(subs.get(d, 50.0) * custom[d] for d in custom) / (wsum or 1), 1) if wsum else 50.0
+        recs.append({
+            "id": c["id"], "ticker": c.get("ticker"), "name": c.get("name"),
+            "market": c.get("market"), "tier1": c.get("tier1"), "tier2": c.get("tier2"),
+            "total": total, "level": models.level_from_score(total),
+            "subscores": subs, "original_total": s.get("total"),
+        })
+    recs.sort(key=lambda r: (-r["total"], r.get("name") or r.get("ticker") or ""))
+    for i, r in enumerate(recs, 1):
+        r["rank"] = i
+    if limit:
+        recs = recs[:int(limit)]
+    return {
+        "strategy": sk, "weights": custom, "weights_sum": round(wsum, 1),
+        "normalized": {d: round(custom[d] / wsum * 100, 1) for d in custom} if wsum else {},
+        "count": len(recs), "items": recs,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 卡脖子传导：上游受限 → 中/下游受益/受影响环节链路（供图谱页「传导模式」）
+# ---------------------------------------------------------------------------
+@app.get("/api/chain/propagation")
+def chain_propagation(tier2: str = None):
+    """给定一个环节，按产业链层级（上游→中游→下游）推导其下游传导链。
+
+    - 选中上游环节 → 下游 = 全部中游 + 下游环节；选中中游 → 下游 = 全部下游环节；
+    - 每个「受影响下游环节」给出代表公司数与平均 bottleneck 策略总分（卡脖子受益强度），
+      以及该环节的入选公司（bottleneck top3）；
+    - 供前端图谱页「传导模式」高亮链路与排序，体现「上游卡脖子→下游国产替代受益」逻辑。
+    """
+    companies = _load_companies()
+    by_t2 = _members_by_tier2(companies)
+    if tier2 and tier2 not in models.TIER2_LIST:
+        return JSONResponse(status_code=400, content={"error": f"未知环节：{tier2}", "valid": models.TIER2_LIST})
+    # 环节在产业链中的层级序号（上游 0 / 中游 1 / 下游 2）
+    tier1_of = {t2: t1 for t1, t2map in models.CHAIN_TAXONOMY.items() for t2 in t2map}
+    level_of = {"上游": 0, "中游": 1, "下游": 2}
+    sel_level = level_of.get(tier1_of.get(tier2), -1) if tier2 else -1
+    targets = []
+    for t2 in models.TIER2_LIST:
+        if not tier2 or t2 == tier2:
+            continue
+        t1 = tier1_of.get(t2)
+        if level_of.get(t1, 9) <= sel_level:
+            continue  # 仅传导到「更下游」环节
+        members = by_t2.get(t2, [])
+        if not members:
+            continue
+        b_scores = [((m.get("scores") or {}).get("bottleneck") or {}).get("total", 0) for m in members]
+        avg_b = round(sum(b_scores) / len(b_scores), 1) if b_scores else 0
+        top = sorted(members, key=lambda m: -(((m.get("scores") or {}).get("bottleneck") or {}).get("total", 0)))[:3]
+        targets.append({
+            "tier2": t2, "tier1": t1, "count": len(members),
+            "avg_bottleneck": avg_b,
+            "companies": [{"id": m["id"], "name": m["name"], "ticker": m.get("ticker"),
+                           "bottleneck": ((m.get("scores") or {}).get("bottleneck") or {}).get("total", 0)}
+                          for m in top],
+        })
+    targets.sort(key=lambda x: x["avg_bottleneck"], reverse=True)
+    return {
+        "source": tier2, "source_tier1": tier1_of.get(tier2) if tier2 else None,
+        "source_level": sel_level,
+        "count": len(targets), "targets": targets,
+    }
+
+
 @app.get("/api/compare")
 def compare(ids: str = None):
     id_list = [i.strip() for i in (ids or "").split(",") if i.strip()][:5]

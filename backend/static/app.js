@@ -65,7 +65,8 @@ function navigate() {
   const route = path.replace(/^\//, "").split("/")[0] || "dashboard";
   document.querySelectorAll("nav#nav a").forEach(a => a.classList.toggle("active", a.dataset.route === route));
   const map = { dashboard: renderDashboard, chain: renderChain, recommendations: renderRecommendations,
-    compare: renderCompare, strategy: renderStrategy, data: renderData, stock: renderStock };
+    compare: renderCompare, watchlist: renderWatchlist, lab: renderLab,
+    strategy: renderStrategy, data: renderData, stock: renderStock };
   (map[route] || renderDashboard)(params);
 }
 window.addEventListener("hashchange", navigate);
@@ -137,6 +138,7 @@ async function renderChain(params) {
   `).join("");
   app.innerHTML = `
     <div class="page-head"><h1>AI 产业链图谱</h1><p>按产业环节理解结构，点击环节查看代表公司。</p></div>
+    <div class="filters"><label class="prop-toggle"><input type="checkbox" id="propMode"> 卡脖子传导模式（点上游环节，高亮下游受益链）</label></div>
     <div class="chain-layout">
       <div class="card tree" id="tree">${treeHtml}</div>
       <div>
@@ -167,9 +169,9 @@ async function renderChain(params) {
       force: { repulsion: 220, edgeLength: [40, 110] }
     }]
   });
-  g.on("click", p => { if (p.data && p.data.tier2) selectNode(p.data.tier2, comps); });
-  document.querySelectorAll("#tree .t2").forEach(el => el.onclick = () => selectNode(el.dataset.t2, comps));
-  if (params.node) selectNode(params.node, comps);
+  g.on("click", p => { if (p.data && p.data.tier2) onChainNodeClick(p.data.tier2); });
+  document.querySelectorAll("#tree .t2").forEach(el => el.onclick = () => onChainNodeClick(el.dataset.t2));
+  if (params.node) onChainNodeClick(params.node);
 }
 async function selectNode(t2, comps) {
   document.querySelectorAll("#tree .t2").forEach(el => el.classList.toggle("active", el.dataset.t2 === t2));
@@ -187,6 +189,30 @@ async function selectNode(t2, comps) {
       `).join("")}</tbody>
     </table></div>
     <div style="margin-top:10px"><span class="tag cmp-add" style="cursor:pointer" onclick="location.hash='#/recommendations?strategy=composite&tier2=${encodeURIComponent(t2)}'">查看「${t2}」环节推荐 →</span></div>`;
+}
+// 卡脖子传导模式：点上游环节，高亮下游受益链（平均卡脖子策略得分降序）
+async function onChainNodeClick(t2) {
+  document.querySelectorAll("#tree .t2").forEach(el => el.classList.toggle("active", el.dataset.t2 === t2));
+  const propOn = $("#propMode") && $("#propMode").checked;
+  if (propOn) { await renderPropagation(t2); return; }
+  await selectNode(t2);
+}
+async function renderPropagation(t2) {
+  const panel = $("#nodePanel");
+  let data;
+  try { data = await api("/api/chain/propagation?tier2=" + encodeURIComponent(t2)); }
+  catch (e) { panel.innerHTML = `<div class="empty">${e.message}</div>`; return; }
+  if (!data.targets.length) {
+    panel.innerHTML = `<div class="section-title" style="margin-top:0">${t2}</div><div class="muted">该环节无更下游传导目标（已是产业链末端，或非上/中游环节）。</div>`;
+    return;
+  }
+  panel.innerHTML = `<div class="section-title" style="margin-top:0">卡脖子传导：${t2} → 下游受益链</div>
+    <div class="muted" style="margin-bottom:8px">受影响下游环节按「平均卡脖子策略得分」降序（得分越高越受益于国产替代）：</div>
+    <div class="prop-list">${data.targets.map(t => `
+      <div class="prop-row">
+        <div class="prop-head"><span><span class="tag grey">${t.tier1}</span> ${t.tier2} <span class="muted">(${t.count}家)</span></span><span><b class="${levelColor(t.avg_bottleneck)}">${t.avg_bottleneck}</b> 均分</span></div>
+        <div style="margin-top:4px">${t.companies.map(c => `<span class="link" onclick="location.hash='#/stock/${c.id}'">${c.name}</span>`).join("、") || '<span class="muted">无</span>'}</div>
+      </div>`).join("")}</div>`;
 }
 
 /* ---------------- 推荐榜单 ---------------- */
@@ -240,6 +266,7 @@ async function renderRecommendations(params) {
       <select class="input" id="fOrder"><option value="desc">降序</option><option value="asc">升序</option></select>
       <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-2);cursor:pointer"><input type="checkbox" id="fExcluded"> 仅看未排除</label>
       <span class="muted">共 <b id="cnt">-</b> 条 · 数据来源：${meta.data_sources.join("、")}</span>
+      <button class="btn" id="btnExportCsv" onclick="exportRecsCsv()">导出 CSV</button>
     </div>
     <div class="legend" id="lvlLegend"></div>
     <div class="card card-pad scroll-x">
@@ -289,6 +316,18 @@ async function renderRecommendations(params) {
   // 排序参数回填需在选项填充之后（loadRecs 内已完成填充）
   if (params.sort_by) $("#fSortBy").value = params.sort_by;
   if (params.order) $("#fOrder").value = params.order;
+  // 导出当前榜单为 CSV（含 BOM 防 Excel 中文乱码）；闭包引用本次 d，总是最新榜单
+  window.exportRecsCsv = function () {
+    if (!d || !d.items) return;
+    const dims = Object.keys(d.weights);
+    const header = ["排名", "名称", "代码", "市场", "环节", "总分", ...dims.map(k => d.dims[k]), "等级", "排除", "推荐理由"];
+    const rows = d.items.map(r => [r.rank, r.name, r.ticker, r.market, r.tier2, r.total,
+      ...dims.map(k => r.subscores[k]), r.level, r.excluded ? "是" : "",
+      (r.reason || "").replace(/[;；]/g, "; ").replace(/\n/g, " ")]);
+    const csv = [header, ...rows].map(r => r.map(x => `"${String(x ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
+    downloadBlob("\ufeff" + csv, `推荐_${d.strategy_name}_${new Date().toISOString().slice(0, 10)}.csv`, "text/csv;charset=utf-8");
+    toast("已导出 CSV（" + d.items.length + " 条）");
+  };
 }
 
 /* ---------------- 个股详情 ---------------- */
@@ -319,6 +358,7 @@ async function renderStock(params) {
           <span class="tag grey">AI相关度 ${(c.ai_relevance * 100).toFixed(0)}%</span>
           <span class="tag grey">${c.consensus ?? 0} 策略共识</span>
           ${c.strategy_tags.map(t => `<span class="tag">${STRAT_NAME[t]}</span>`).join("")}
+          <span class="tag watch-add" onclick="watchAdd('${c.id}', this)">☆ 加自选</span>
         </div>
       </div>
       <div style="text-align:right">
@@ -368,18 +408,88 @@ async function renderStock(params) {
       <div class="kv"><div class="k">数据来源</div><div>${c.data_source}</div>
       <div class="k">策略版本</div><div>${c.strategy_version}</div>
       <div class="k">更新时间</div><div>${c.updated_at}</div></div>
-    </div>`;
+    </div>
+    ${m.price != null ? `<div class="section-title">价格走势（近一年收盘价）</div><div class="card card-pad"><div id="priceChart" class="chart"></div></div>` : ""}
+    <div class="section-title">评分趋势（多策略历史 · 在线刷新后逐次累积）</div>
+    <div class="card card-pad"><div id="scoreTrendChart" class="chart"></div></div>`;
+  // 价格走势 + 评分趋势图（异步拉取，不阻礁首屏；未上市无价格不画价格图）
+  (async () => {
+    if (m.price != null) {
+      try {
+        const ph = await api("/api/companies/" + encodeURIComponent(params.id) + "/prices");
+        if (ph.items && ph.items.length) {
+          const pc = chart("priceChart");
+          pc.setOption({
+            tooltip: { trigger: "axis" },
+            grid: { left: 50, right: 30, top: 20, bottom: 30 },
+            xAxis: { type: "category", data: ph.items.map(x => x.date) },
+            yAxis: { type: "value", scale: true },
+            series: [{ type: "line", data: ph.items.map(x => x.close), smooth: true,
+                       areaStyle: { opacity: .08 }, lineStyle: { color: "#2f6bff" }, itemStyle: { color: "#2f6bff" } }]
+          });
+        }
+      } catch (e) {}
+    }
+    try {
+      const sh = await api("/api/companies/" + encodeURIComponent(params.id) + "/score-history");
+      if (sh.items && sh.items.length) {
+        const times = [...new Set(sh.items.map(x => x.updated_at))];
+        const stData = {}; STRATS.forEach(s => stData[s] = times.map(() => null));
+        sh.items.forEach(x => { const i = times.indexOf(x.updated_at); if (i >= 0 && stData[x.strategy]) stData[x.strategy][i] = x.total; });
+        const tc = chart("scoreTrendChart");
+        tc.setOption({
+          tooltip: { trigger: "axis" }, legend: { data: STRATS.map(s => STRAT_NAME[s]), top: 0 },
+          grid: { left: 40, right: 30, top: 36, bottom: 30 },
+          xAxis: { type: "category", data: times },
+          yAxis: { type: "value", min: 0, max: 100 },
+          series: STRATS.map(s => ({ name: STRAT_NAME[s], type: "line", data: stData[s], connectNulls: true }))
+        });
+        if (times.length < 2) tc.setOption({ title: { text: "当前仅 1 个时点（种子）；在线刷新后评分趋势将逐次累积", left: "center", top: "middle", textStyle: { color: "#93a3b3", fontSize: 12 } } });
+      }
+    } catch (e) {}
+  })();
 }
 
 /* ---------------- 对比分析 ---------------- */
 let ALL_COMPANIES = null;
-let CMP = [];  // 跨页面「对比购物车」：存放待对比公司 id（最多 5 个），从推荐榜/产业链页一键加入
+let _COMPANY_BY_ID_JS = null;  // id→company 名查找表，供浮动对比条/跨页快速显示名称
+// 跨页面「对比购物车」CMP：localStorage 持久化（刷新/重启不丢），最多 5 个
+const CMP_KEY = "ai_cmp_ids";
+let CMP = JSON.parse(localStorage.getItem(CMP_KEY) || "[]");
+function saveCmp() { localStorage.setItem(CMP_KEY, JSON.stringify(CMP)); renderCmpBar(); }
 window.cmpAdd = function (id) {
   if (CMP.includes(id)) { toast("已在对比列表"); return; }
   if (CMP.length >= 5) { toast("最多对比 5 家"); return; }
-  CMP.push(id);
+  CMP.push(id); saveCmp();
   toast("已加入对比（" + CMP.length + "/5）");
 };
+window.cmpRemove = function (id) { CMP = CMP.filter(x => x !== id); saveCmp(); };
+// 浮动对比条：跨页面常驻显示已选，一键跳转对比页
+function renderCmpBar() {
+  const bar = $("#cmpBar");
+  if (!bar) return;
+  if (!CMP.length) { bar.classList.remove("show"); return; }
+  bar.classList.add("show");
+  $("#cmpBarChips").innerHTML = CMP.map(id => {
+    const c = (_COMPANY_BY_ID_JS || {})[id];
+    return `<span class="chip" onclick="cmpRemove('${id}')">${c ? c.name : id} ✕</span>`;
+  }).join("");
+}
+// 自选股：加入（后端持久化，跨刷新/重启保留；reset 不清空——关注的是公司本身）
+window.watchAdd = async function (id, btn) {
+  try {
+    const r = await api("/api/watchlist/" + encodeURIComponent(id), { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    toast(r.added ? "已加入自选" : "已在自选列表");
+    if (btn && r.added) btn.classList.add("on");
+  } catch (e) { toast(e.message); }
+};
+// 文件下载（导出 CSV / Markdown 用，纯前端 Blob）
+function downloadBlob(content, filename, mime) {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a"); a.href = url; a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 async function renderCompare(params) {
   app.innerHTML = `
     <div class="page-head"><h1>多股对比</h1><p>搜索并选择 2~5 家同环节或同策略公司横向对比。</p></div>
@@ -403,6 +513,8 @@ async function renderCompare(params) {
   async function ensureCompanies() {
     if (!ALL_COMPANIES) {
       try { ALL_COMPANIES = (await api("/api/companies")).items; } catch (e) { ALL_COMPANIES = []; }
+      _COMPANY_BY_ID_JS = {}; ALL_COMPANIES.forEach(c => _COMPANY_BY_ID_JS[c.id] = c);
+      renderCmpBar();  // 公司名表加载后刷新浮动条（可显示名称而非 id）
     }
     return ALL_COMPANIES;
   }
@@ -486,6 +598,7 @@ async function drawCompare(ids) {
     ["rnd_ratio", "研发强度", v => v + "%"]
   ];
   $("#cmpOut").innerHTML = `
+    <div style="margin-bottom:10px"><button class="btn" onclick="exportCompareMd()">导出 Markdown</button></div>
     <div class="card card-pad scroll-x" style="margin-bottom:14px"><table class="tbl">
       <thead><tr><th>指标</th>${d.companies.map(c => `<th>${c.name}<br/><span class="muted">${c.ticker}</span></th>`).join("")}</tr></thead>
       <tbody>${cols.map(([k, label, fn]) => `<tr><td class="muted">${label}</td>${d.companies.map(c => `<td class="num">${fn(c[k])}</td>`).join("")}</tr>`).join("")}
@@ -509,6 +622,128 @@ async function drawCompare(ids) {
     xAxis: { type: "category", data: d.bar.dims }, yAxis: { type: "value", max: 100 },
     series: d.bar.series.map(s => ({ name: s.name, type: "bar", data: s.values }))
   });
+  // 导出对比表为 Markdown（含基础指标 + 策略总分）
+  window.exportCompareMd = function () {
+    if (!d || !d.companies) return;
+    let md = `# 多股对比（${d.companies.map(c => c.name).join(" vs ")}）\n\n`;
+    md += `## 基础指标\n\n| 指标 | ${d.companies.map(c => c.name).join(" | ")} |\n|---|${d.companies.map(_ => "---").join("|")}|\n`;
+    const rows = [["市值", c => cap(c.market_cap)], ["AI相关度", c => (c.ai_relevance * 100).toFixed(0) + "%"],
+      ["涨跌", c => c.change_pct == null ? "-" : (c.change_pct >= 0 ? "+" : "") + c.change_pct.toFixed(2) + "%"],
+      ["PE", c => c.pe], ["PB", c => c.pb], ["PS", c => c.ps],
+      ["营收增速", c => c.revenue_growth == null ? "-" : c.revenue_growth + "%"],
+      ["毛利率", c => c.gross_margin + "%"], ["净利率", c => c.net_margin + "%"],
+      ["ROE", c => c.roe + "%"], ["负债率", c => c.debt_ratio + "%"], ["研发强度", c => c.rnd_ratio + "%"]];
+    rows.forEach(([lab, fn]) => { md += `| ${lab} | ${d.companies.map(fn).join(" | ")} |\n`; });
+    md += `\n## 策略总分\n\n| 策略 | ${d.companies.map(c => c.name).join(" | ")} |\n|---|${d.companies.map(_ => "---").join("|")}|\n`;
+    STRATS.forEach(s => { md += `| ${STRAT_NAME[s]} | ${d.companies.map(c => c.scores[s]).join(" | ")} |\n`; });
+    downloadBlob(md, `对比_${d.companies.map(c => c.ticker).join("_")}.md`, "text/markdown;charset=utf-8");
+    toast("已导出 Markdown");
+  };
+}
+
+/* ---------------- 自选股 ---------------- */
+async function renderWatchlist() {
+  let d;
+  try { d = await api("/api/watchlist"); }
+  catch (e) { app.innerHTML = `<div class="empty">加载失败：${e.message}</div>`; return; }
+  app.innerHTML = `
+    <div class="page-head"><h1>自选股</h1><p>持续跟踪关注的公司；行情/评分随在线刷新自动更新，跨刷新/重启保留。</p></div>
+    <div class="card card-pad scroll-x">
+      <table class="tbl">
+        <thead><tr><th>名称</th><th>代码</th><th>市场</th><th>环节</th><th>涨跌</th><th>共识</th><th>最高分</th><th>添加时间</th><th>操作</th></tr></thead>
+        <tbody id="wlBody"></tbody>
+      </table>
+    </div>`;
+  if (!d.items.length) {
+    $("#wlBody").innerHTML = `<tr><td colspan="9" class="muted" style="text-align:center;padding:30px">尚无自选股。在个股页或推荐榜点击「☆ 加自选」添加。</td></tr>`;
+    return;
+  }
+  $("#wlBody").innerHTML = d.items.map(c => `
+    <tr>
+      <td><span class="link" onclick="location.hash='#/stock/${c.id}'">${c.name}</span></td>
+      <td>${c.ticker}</td><td>${c.market}</td><td>${c.tier2}</td>
+      <td>${chg(c.change_pct)}</td><td>${c.consensus ?? 0}</td>
+      <td><b class="${levelColor(c.best_total ?? 0)}">${c.best_total ?? "-"}</b></td>
+      <td class="muted">${c.added_at || "-"}</td>
+      <td><span class="tag cmp-add" onclick="cmpAdd('${c.id}')">+对比</span> <span class="tag warn" onclick="wlRemove('${c.id}')">移除</span></td>
+    </tr>`).join("");
+}
+window.wlRemove = async function (id) {
+  try { await api("/api/watchlist/" + encodeURIComponent(id), { method: "DELETE" }); toast("已移除自选"); renderWatchlist(); }
+  catch (e) { toast("移除失败：" + e.message); }
+};
+
+/* ---------------- 策略实验室 ---------------- */
+let _LAB = { strategy: "composite", weights: {} };
+let _LAB_STRAT_DEFS = null;
+async function renderLab() {
+  let stratDefs;
+  try { stratDefs = await api("/api/strategies"); }
+  catch (e) { app.innerHTML = `<div class="empty">策略定义加载失败：${e.message}</div>`; return; }
+  _LAB_STRAT_DEFS = stratDefs.items;
+  const cur = stratDefs.items.find(s => s.key === _LAB.strategy) || stratDefs.items[0];
+  _LAB.strategy = cur.key;
+  if (!_LAB.weights[cur.key]) _LAB.weights[cur.key] = { ...cur.weights };
+  const w = _LAB.weights[cur.key];
+  app.innerHTML = `
+    <div class="page-head"><h1>策略实验室</h1><p>拖动滑块调整维度权重，实时推演榜单变化（不入主库，仅交互对比；推演分与原分对照）。</p></div>
+    <div class="tabs">${STRATS.map(s => `<div class="tab ${s === _LAB.strategy ? "active" : ""}" onclick="labPick('${s}')">${STRAT_NAME[s]}</div>`).join("")}</div>
+    <div class="card card-pad">
+      <div class="lab-controls" id="labCtrl"></div>
+      <div class="lab-presets">
+        <button class="btn" onclick="labPreset('default')">恢复默认权重</button>
+        <button class="btn" onclick="labPreset('equal')">均等权重</button>
+        <button class="btn" onclick="labPreset('growth')">成长优先预设</button>
+        <button class="btn primary" onclick="labRun()">推演榜单 →</button>
+      </div>
+      <div class="muted" id="labHint" style="margin-top:10px"></div>
+    </div>
+    <div class="section-title">推演结果（按自定义权重重排，展示前 20）</div>
+    <div class="card card-pad scroll-x">
+      <table class="tbl"><thead><tr><th>排名</th><th>名称</th><th>环节</th><th>推演分</th><th>原分</th><th>变化</th><th>等级</th></tr></thead><tbody id="labRows"></tbody></table>
+    </div>`;
+  drawLabControls(cur, w);
+  labRun();  // 首屏自动跑一次，让用户立即看到原分对照
+}
+function drawLabControls(strat, w) {
+  $("#labCtrl").innerHTML = Object.entries(strat.dims).map(([k, name]) => `
+    <label title="${name}">${name}</label>
+    <input type="range" min="0" max="40" value="${w[k] ?? 0}" data-dim="${k}" oninput="labSlide('${k}', this.value)">
+    <span class="wv" id="wv-${k}">${w[k] ?? 0}</span>`).join("");
+  labUpdateHint();
+}
+window.labPick = function (s) { _LAB.strategy = s; if (!_LAB.weights[s]) { const def = (_LAB_STRAT_DEFS || []).find(x => x.key === s); if (def) _LAB.weights[s] = { ...def.weights }; } renderLab(); };
+window.labSlide = function (k, v) {
+  const strat = _LAB.weights[_LAB.strategy] || (_LAB.weights[_LAB.strategy] = {});
+  strat[k] = Number(v);
+  const el = $("#wv-" + k); if (el) el.textContent = v;
+  labUpdateHint();
+};
+window.labPreset = function (kind) {
+  const cur = (_LAB_STRAT_DEFS || []).find(s => s.key === _LAB.strategy); if (!cur) return;
+  const dims = Object.keys(cur.weights);
+  if (kind === "default") _LAB.weights[_LAB.strategy] = { ...cur.weights };
+  else if (kind === "equal") { const v = Math.floor(100 / dims.length); _LAB.weights[_LAB.strategy] = Object.fromEntries(dims.map(d => [d, v])); }
+  else if (kind === "growth") { const m = { growth: 40, profitability: 25, momentum: 20, ai_relevance: 15 }; _LAB.weights[_LAB.strategy] = Object.fromEntries(dims.map(d => [d, m[d] ?? 0])); }
+  renderLab();
+};
+window.labRun = async function () {
+  const w = _LAB.weights[_LAB.strategy] || {};
+  try {
+    const r = await api("/api/score-lab", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ strategy: _LAB.strategy, weights: w, limit: 20 }) });
+    $("#labRows").innerHTML = r.items.map(x => {
+      const delta = +(x.total - x.original_total).toFixed(1);
+      const cls = delta > 0.5 ? "up" : delta < -0.5 ? "down" : "";
+      return `<tr><td><b>${x.rank}</b></td><td><span class="link" onclick="location.hash='#/stock/${x.id}'">${x.name}</span></td><td>${x.tier2}</td><td><b>${x.total}</b></td><td class="muted">${x.original_total}</td><td class="${cls}">${delta > 0 ? "+" : ""}${delta}</td><td>${lvlBadge(x.level)}</td></tr>`;
+    }).join("");
+    labUpdateHint(r);
+  } catch (e) { toast(e.message); }
+};
+function labUpdateHint(r) {
+  const el = $("#labHint"); if (!el) return;
+  const w = _LAB.weights[_LAB.strategy] || {};
+  const sum = Object.values(w).reduce((a, b) => a + (b || 0), 0);
+  el.textContent = `当前权重和 ${sum}（推演时按比例归一为 100%）${r ? `；本轮 ${r.count} 家参与排序。` : ""}`;
 }
 
 /* ---------------- 策略说明 ---------------- */
@@ -657,4 +892,5 @@ async function renderData() {
     $("#ver").textContent = `v${m.version}`;
   } catch (e) { $("#meta-pill").textContent = "接口未连接"; }
   navigate();
+  ensureCompanies();  // 后台加载公司名表，供浮动对比条显示名称
 })();
