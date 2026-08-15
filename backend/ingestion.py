@@ -56,6 +56,23 @@ def beijing_now():
     return common.beijing_now()
 
 
+def source_status():
+    """数据源可用性快照（不触发网络 / 不导入重依赖，供 /api/health 展示）。
+
+    - tushare：需同时「已安装」且「配置了 token」（环境变量或 .env）；
+    - akshare / yfinance：仅看是否已安装（是否实际联网成功由刷新时优雅回退兜底）。
+    用 importlib.util.find_spec 判断是否安装，避免 import 重依赖拖慢健康检查。
+    """
+    import importlib.util
+    return {
+        config.SOURCE_TUSHARE: (
+            bool(_load_tushare_token()) and importlib.util.find_spec("tushare") is not None
+        ),
+        config.SOURCE_AKSHARE: importlib.util.find_spec("akshare") is not None,
+        config.SOURCE_YFINANCE: importlib.util.find_spec("yfinance") is not None,
+    }
+
+
 def init_if_empty(conn):
     if db.count_companies(conn) == 0:
         rebuild_from_seed(conn)
@@ -177,6 +194,17 @@ def _put(metrics, key, val, lo=None, hi=None, nd=1):
     return True
 
 
+def _num(v):
+    """把 DataFrame 单元格安全转成 float（akshare 单元格可能是 str/带逗号/None）。
+
+    失败返回 None；调用方统一用 _put / 显式 >0 守卫过滤，绝不把脏值写进 metrics。
+    """
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def _load_tushare_token(path=None):
     """读取 tushare token（优先级：环境变量 > 项目根目录 .env 文件）。
 
@@ -213,6 +241,18 @@ def _init_tushare():
         return None
 
 
+def _init_akshare():
+    """惰性导入 akshare（免费、无需 token 的 A股 数据源，模块级函数接口）。
+
+    未安装 / 导入失败均返回 None（A股 继续向后回退到 yfinance 路径）。akshare
+    依赖较重（pandas 等），故保持惰性导入，不影响「轻量栈 + 离线可看」的默认体验。
+    """
+    try:
+        return importlib.import_module("akshare")
+    except Exception:
+        return None
+
+
 # 轻微限速：3 个接口 × 约 40 家 A股，避免触发 tushare 频控（测试中可置 0）
 _TS_SLEEP = 0.2
 
@@ -225,6 +265,9 @@ _TS_SLEEP = 0.2
 _YF_SLEEP = 1.0
 _YF_RL_WAIT = 15.0
 _YF_RL_ABORT = 5
+
+# akshare 标的间限速（免费源，每标的至少一次 hist 请求；测试中可置 0）
+_AK_SLEEP = 0.5
 
 
 def _ts_code(ticker):
@@ -304,6 +347,70 @@ def _ts_fina_indicator(pro, ticker, metrics):
     return changed
 
 
+# ---------------------------------------------------------------------------
+# akshare 数据源（A股 免费免 token 源）：前复权日线（行情）+ 全市场快照（估值/市值）
+# ---------------------------------------------------------------------------
+def _ak_date_str(d):
+    """把 akshare 日期（datetime.date 或 str）统一成 YYYY-MM-DD。"""
+    if hasattr(d, "strftime"):
+        return d.strftime("%Y-%m-%d")
+    s = str(d)
+    return f"{s[:4]}-{s[4:6]}-{s[6:8]}" if len(s) == 8 else s
+
+
+def _ak_daily_closes(ak, ticker, days=400):
+    """akshare stock_zh_a_hist：A股 前复权日线 → [(date, close), ...]（升序）。
+
+    与 tushare/yfinance 行情路径口径一致：近 1 年收盘价，供价格/涨跌/动量/分位/回撤
+    派生，并持久化到 price_history 供个股 K线。接口异常 / 无数据返回 None（调用方
+    保留种子缓存，离线安全）。
+    """
+    try:
+        end = datetime.now().strftime("%Y%m%d")
+        start = (datetime.now() - timedelta(days=days)).strftime("%Y%m%d")
+        df = ak.stock_zh_a_hist(symbol=ticker, period="daily",
+                                start_date=start, end_date=end, adjust="qfq")
+    except Exception:
+        return None
+    if df is None or getattr(df, "empty", True):
+        return None
+    try:
+        df = df.sort_values("日期")
+        dates = [_ak_date_str(d) for d in df["日期"].tolist()]
+        closes = [float(x) for x in df["收盘"].tolist()]
+        out = list(zip(dates, closes))
+    except Exception:
+        return None
+    return out or None
+
+
+def _ak_spot_map(ak):
+    """akshare stock_zh_a_spot_em：全 A股 快照（一次调用），构建 {代码: {pe, pb, total_mv}}。
+
+    - 市盈率-动态 / 市净率 直接映射到 metrics.pe / pb（无 PS，PS 保留种子值）；
+    - 总市值单位为「元」，调用方 /1e8 得「亿元人民币」；
+    - 一次全市场快照缓存复用，避免对约 40 家 A股 逐标的发起全量请求；
+      接口异常 / 空数据返回 {}（调用方按「无估值」处理，行情照常，估值保留种子值）。
+    """
+    try:
+        df = ak.stock_zh_a_spot_em()
+    except Exception:
+        return {}
+    if df is None or getattr(df, "empty", True):
+        return {}
+    out = {}
+    try:
+        codes = [str(c).zfill(6) for c in df["代码"].tolist()]
+        pes = df["市盈率-动态"].tolist()
+        pbs = df["市净率"].tolist()
+        mvs = df["总市值"].tolist()
+        for code, pe, pb, mv in zip(codes, pes, pbs, mvs):
+            out[code] = {"pe": _num(pe), "pb": _num(pb), "total_mv": _num(mv)}
+    except Exception:
+        return {}
+    return out
+
+
 # yfinance info 字段 → metrics 键（比率为 0-1 小数，×100 转百分比）
 _YF_INFO_RATIO_MAP = (
     ("gross_margin", "grossMargins", -100, 100),
@@ -344,16 +451,40 @@ def _yf_fundamentals(tk, market, metrics):
     return changed
 
 
-def refresh_live(conn, limit=None, timeout=12, yf=_UNSET, ts_pro=_UNSET):
+def _pick_source(market, ts_pro, ak, yf):
+    """按 config.SOURCE_PRIORITY 与「实际可用性」为该标的选择数据源。
+
+    返回 "tushare" / "akshare" / "yfinance" / None（全部不可用 → 离线优雅失败）。
+    优先级顺序由 config.SOURCE_PRIORITY 单一事实来源决定，新增来源只需在
+    config 登记并在此映射一个可用性判断，无需改动 refresh_live 主循环结构。
+    """
+    avail = {
+        config.SOURCE_TUSHARE: ts_pro is not None,
+        config.SOURCE_AKSHARE: ak is not None,
+        config.SOURCE_YFINANCE: yf is not None,
+    }
+    name_to_key = {
+        config.SOURCE_TUSHARE: "tushare",
+        config.SOURCE_AKSHARE: "akshare",
+        config.SOURCE_YFINANCE: "yfinance",
+    }
+    for src in config.SOURCE_PRIORITY.get(market, ()):
+        if avail.get(src):
+            return name_to_key[src]
+    return None
+
+
+def refresh_live(conn, limit=None, timeout=12, yf=_UNSET, ts_pro=_UNSET, ak=_UNSET):
     """在线刷新行情 + 基本面关键数据。返回操作摘要。失败项保留原缓存。
 
-    数据源路由：
-      - A股（ts_pro 可用）→ tushare：daily 行情 + daily_basic 估值/市值 + fina_indicator 基本面；
-      - A股（ts_pro 不可用）→ yfinance 行情（旧路径，基本面保持种子值）；
-      - 美股/港股 → yfinance：history 行情 + info 基本面。
+    数据源路由（优先级回退链见 config.SOURCE_PRIORITY）：
+      - A股 → tushare（需 token，行情+估值/市值+基本面）→ akshare（免费免 token，
+        行情+估值/市值，基本面保留种子值）→ yfinance（覆盖差，仅兜底）；
+      - 美股/港股 → yfinance：history 行情 + info 基本面；
+      - 未上市 → 跳过（无实时行情）。
 
-    yf/ts_pro 注入约定（区分「省略」与「显式 None」，避免离线守卫被绕过）：
-      - 省略（= _UNSET）：惰性初始化（yfinance 导入 / TUSHARE_TOKEN 初始化 tushare）；
+    yf/ts_pro/ak 注入约定（区分「省略」与「显式 None」，避免离线守卫被绕过）：
+      - 省略（= _UNSET）：惰性初始化（yfinance / akshare 导入，TUSHARE_TOKEN 初始化 tushare）；
       - 显式 None：强制禁用对应数据源（离线 / 测试桩场景），不尝试导入或联网；
       - 显式传入桩/真实客户端：用其执行刷新。
     离网安全：任何网络失败都保留原缓存，保证「离网后可查看」。
@@ -365,6 +496,9 @@ def refresh_live(conn, limit=None, timeout=12, yf=_UNSET, ts_pro=_UNSET):
             yf = None
     if ts_pro is _UNSET:
         ts_pro = _init_tushare()
+    if ak is _UNSET:
+        ak = _init_akshare()
+    ak_spot_map = None  # 惰性缓存 akshare 全市场快照（首次 A股 触发时拉取一次）
     rows = db.load_all(conn)
     if limit:
         # 「前 N 家」语义修正：原实现按 ticker 字母序切片，刷新的是任意字母序公司，
@@ -393,13 +527,16 @@ def refresh_live(conn, limit=None, timeout=12, yf=_UNSET, ts_pro=_UNSET):
             continue
         metrics = json.loads(r["metrics_json"])
         new_source = r["data_source"]
-        yf_path = not (market == "A股" and ts_pro is not None)
+        # 按优先级回退链选源：tushare → akshare → yfinance（A股）/ yfinance（美/港股）。
+        source = _pick_source(market, ts_pro, ak, yf)
         ok = False
         retried = False
         price_pairs = []  # 收集 (date, close) 用于 price_history（K线），离线/失败时留空
         while True:
             try:
-                if not yf_path:
+                if source is None:
+                    raise RuntimeError("无可用数据源（未安装 yfinance/akshare 或未配置 tushare token）")
+                if source == "tushare":
                     # ---- tushare 路径（A股）：行情 + 估值/市值 + 基本面 ----
                     pairs = _ts_daily_closes(ts_pro, ticker)
                     closes = [c for _, c in pairs] if pairs else None
@@ -422,8 +559,41 @@ def refresh_live(conn, limit=None, timeout=12, yf=_UNSET, ts_pro=_UNSET):
                         new_source = f"{config.SOURCE_TUSHARE}({_ts_code(ticker)})"
                         updated += 1
                         ok = True
+                elif source == "akshare":
+                    # ---- akshare 路径（A股 免费源）：行情 + 估值/市值快照；基本面保留种子值 ----
+                    pairs = _ak_daily_closes(ak, ticker)
+                    closes = [c for _, c in pairs] if pairs else None
+                    fetched_price = False
+                    if closes:
+                        price = closes[-1]
+                        prev_close = closes[-2] if len(closes) >= 2 else price
+                        _merge_market_metrics(metrics, price, prev_close, closes)
+                        fetched_price = True
+                        price_pairs = pairs  # 收集用于 price_history（K线）
+                    # 估值/市值：全市场快照一次拉取、跨标的缓存复用（PE 动态 / PB / 总市值；PS 保留种子值）
+                    if ak_spot_map is None:
+                        ak_spot_map = _ak_spot_map(ak)
+                    spot = ak_spot_map.get(ticker) if ak_spot_map else None
+                    fetched_cap = False
+                    if spot:
+                        _put(metrics, "pe", spot.get("pe"), lo=0.5, hi=2000)
+                        _put(metrics, "pb", spot.get("pb"), lo=0.05, hi=300)
+                        mv = spot.get("total_mv")
+                        if isinstance(mv, (int, float)) and mv > 0:
+                            conv = round(mv / 1e8, 1)
+                            if conv > 0:  # 零值/负值守卫：不销毁种子有效市值（与 yfinance 路径一致）
+                                metrics["market_cap"] = conv
+                                fetched_cap = True
+                    time.sleep(_AK_SLEEP)  # 免费源，标的间轻限速
+                    if not (fetched_price or fetched_cap):
+                        failed += 1
+                        errors.append(f"{ticker}: 未获取到有效行情数据")
+                    else:
+                        new_source = f"{config.SOURCE_AKSHARE}({ticker})"
+                        updated += 1
+                        ok = True
                 else:
-                    # ---- yfinance 路径（美股/港股；无 tushare 时的 A股 回退）----
+                    # ---- yfinance 路径（美股/港股；A股 兜底）----
                     if yf is None:
                         raise RuntimeError("yfinance 未安装")
                     sym = _yf_symbol(ticker, market)
@@ -484,7 +654,7 @@ def refresh_live(conn, limit=None, timeout=12, yf=_UNSET, ts_pro=_UNSET):
                 # Yahoo 限流（YFRateLimitError）：等待后重试一次；仍限流则计失败并
                 # 累计连续限流数，达到 _YF_RL_ABORT 提前中止整轮刷新（见下方守卫）。
                 rate_limited = "RateLimit" in type(e).__name__
-                if rate_limited and yf_path and not retried:
+                if rate_limited and source == "yfinance" and not retried:
                     retried = True
                     time.sleep(_YF_RL_WAIT)
                     continue
@@ -492,13 +662,13 @@ def refresh_live(conn, limit=None, timeout=12, yf=_UNSET, ts_pro=_UNSET):
                 errors.append(f"{ticker}: {type(e).__name__}: {e}")
                 rl_streak = rl_streak + 1 if rate_limited else 0
                 break
-        if yf_path:
-            time.sleep(_YF_SLEEP)  # 标的间限速，降低 Yahoo 限流概率
+        if source == "yfinance":
+            time.sleep(_YF_SLEEP)  # 标的间限速，降低 Yahoo 限流概率（akshare/tushare 限速已在各自分支内）
         if rl_streak >= _YF_RL_ABORT:
             errors.append(
                 f"Yahoo 连续限流 {rl_streak} 次，提前中止本次刷新："
                 f"剩余 {len(rows) - idx - 1} 家未尝试（原缓存完整保留）；"
-                f"A股 建议配置 TUSHARE_TOKEN（环境变量或项目根目录 .env）走 tushare 数据源"
+                f"A股 建议安装 akshare（免费免 token）或配置 TUSHARE_TOKEN（环境变量或 .env）"
             )
             break
         if not ok:

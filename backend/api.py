@@ -232,7 +232,12 @@ def health():
     conn = _conn()
     n = db.count_companies(conn)
     conn.close()
-    return {"status": "ok", "companies": n, "version": config.STRATEGY_VERSION}
+    return {
+        "status": "ok", "companies": n, "version": config.STRATEGY_VERSION,
+        # 数据源可用性（供运维/前端判断「在线刷新会走哪些来源」）：tushare 需 token，
+        # akshare/yfinance 仅看是否已安装；不触发网络，保证健康检查始终轻快。
+        "data_sources": ingestion.source_status(),
+    }
 
 
 @app.get("/api/meta")

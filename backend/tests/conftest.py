@@ -31,23 +31,24 @@ def _cleanup_tmp():
 def _no_rate_limit_sleeps():
     """测试中关闭刷新的限速/退避等待（桩无网络，sleep 只会拖慢套件）。"""
     from backend import ingestion
-    saved = (ingestion._TS_SLEEP, ingestion._YF_SLEEP, ingestion._YF_RL_WAIT)
-    ingestion._TS_SLEEP = ingestion._YF_SLEEP = ingestion._YF_RL_WAIT = 0
+    saved = (ingestion._TS_SLEEP, ingestion._YF_SLEEP, ingestion._YF_RL_WAIT, ingestion._AK_SLEEP)
+    ingestion._TS_SLEEP = ingestion._YF_SLEEP = ingestion._YF_RL_WAIT = ingestion._AK_SLEEP = 0
     yield
-    ingestion._TS_SLEEP, ingestion._YF_SLEEP, ingestion._YF_RL_WAIT = saved
+    ingestion._TS_SLEEP, ingestion._YF_SLEEP, ingestion._YF_RL_WAIT, ingestion._AK_SLEEP = saved
 
 
 @pytest.fixture(autouse=True)
 def _isolate_tushare_token(monkeypatch):
     """测试离线隔离：禁止 _init_tushare 读取真实 TUSHARE_TOKEN（环境变量 /.env）。
 
-    背景：refresh_live 的 ts_pro 参数「省略」时会惰性调 _init_tushare() 初始化真实
-    tushare 客户端；若开发机配了 .env 里的真实 token，省略 ts_pro 的用例会触发真实
-    联网（覆盖种子市值、限流），使「离线守卫」类断言集体失败且测试不可复现。
-    这里把 _init_tushare patch 成返回 None，使「省略 ts_pro」等价于「未配置 token →
-    A股回退 yfinance 路径」，与测试注入的 yf 桩路径一致；显式传 ts_pro 桩的用例
-    （test_refresh_a_share_via_tushare_*）不受影响（ts_pro 非 _UNSET 时不调本函数），
-    直接测 _load_tushare_token 的用例也不受影响。
+    背景：refresh_live 的 ts_pro / ak 参数「省略」时会惰性调 _init_tushare() /
+    _init_akshare() 初始化真实客户端；若开发机配了 .env 里的真实 token 或安装了
+    akshare，省略参数的用例会触发真实联网（覆盖种子市值、限流），使「离线守卫」
+    类断言集体失败且测试不可复现。这里把二者 patch 成返回 None，使「省略」等价于
+    「未配置 token / 未安装 akshare → 沿回退链继续」，与测试注入的 yf 桩路径一致；
+    显式传 ts_pro / ak 桩的用例（test_refresh_a_share_via_*）不受影响（参数非
+    _UNSET 时不调本函数），直接测 _load_tushare_token 的用例也不受影响。
     """
     from backend import ingestion
     monkeypatch.setattr(ingestion, "_init_tushare", lambda: None)
+    monkeypatch.setattr(ingestion, "_init_akshare", lambda: None)

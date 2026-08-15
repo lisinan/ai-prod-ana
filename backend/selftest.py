@@ -31,12 +31,14 @@ def main():
     tmp = tempfile.mkdtemp(prefix="ai_selftest_")
     config.DATA_DIR = tmp
     config.DB_PATH = os.path.join(tmp, "app.db")
-    # 离线隔离：禁止 _init_tushare 读取真实 TUSHARE_TOKEN（开发机 .env 里的真实 token
-    # 会使「省略 ts_pro」的刷新用例触发真实联网，覆盖种子市值、限流，导致 selftest
-    # 不可复现地失败）。等价于「未配置 token → A股回退 yfinance 路径」，与各用例注入
-    # 的 yf 桩路径一致；第 15/20 节额外显式传 ts_pro=None 作双保险。
+    # 离线隔离：禁止 _init_tushare 读取真实 TUSHARE_TOKEN、禁止 _init_akshare 惰性导入
+    # 真实 akshare（开发机 .env 里的真实 token / 已安装的 akshare 会使「省略参数」的刷新
+    # 用例触发真实联网，覆盖种子市值、限流，导致 selftest 不可复现地失败）。等价于
+    # 「未配置 token / 未安装 akshare → 沿回退链继续」，与各用例注入的 yf 桩路径一致；
+    # 第 15/20 节额外显式传 ts_pro=None 作双保险。
     from . import ingestion as _ing
     _ing._init_tushare = lambda: None
+    _ing._init_akshare = lambda: None
     try:
         _run(tmp)
     finally:

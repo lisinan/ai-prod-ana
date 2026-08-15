@@ -48,12 +48,13 @@ python -m backend.selftest
 python -m pytest backend/tests -q
 ```
 
-可选（在线刷新真实行情与基本面）：
-- **A股**：`pip install tushare`，并配置 token（二选一，环境变量优先）：
-  - 环境变量 `TUSHARE_TOKEN`；
-  - 或在项目根目录新建 `.env` 文件写入 `TUSHARE_TOKEN=你的token`（已被 .gitignore，**刷新时热读取，无需重启服务**）；
+可选（在线刷新真实行情与基本面）。数据源按优先级自动回退（单一事实来源 `backend/config.py::SOURCE_PRIORITY`）：
+- **A股**：`tushare`（需 token，行情+估值+基本面最完整）→ **`akshare`**（免费免 token，行情+估值/市值，基本面保留种子值）→ `yfinance`（覆盖差，仅兜底）：
+  - tushare token（二选一，环境变量优先）：环境变量 `TUSHARE_TOKEN`；或在项目根目录新建 `.env` 文件写入 `TUSHARE_TOKEN=你的token`（已被 .gitignore，**刷新时热读取，无需重启服务**）；
+  - `pip install akshare` 即可获得**免费、免 token** 的 A股 实时行情与估值/市值（**推荐**，无需注册任何 token）；
 - **美股/港股**：`pip install yfinance`（行情 + info 基本面；带标的间限速、限流等待重试一次、连续限流 5 次提前中止的韧性守卫）；
-- 未配置 token 时自动回退：A股 走 yfinance 行情路径（Yahoo 对 A股 覆盖差且易限流，**建议配置 tushare token**），基本面保留种子值。
+- 均未安装 / 未配置时自动离线回退：保留内置种子缓存，刷新摘要计入失败项但不破坏缓存（离网安全）。
+- 可用性总览：`GET /api/health` 返回 `data_sources`（tushare/akshare/yfinance 是否就绪），一眼判断当前在线刷新会走哪些来源。
 
 ## 三、目录结构
 

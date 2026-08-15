@@ -5,8 +5,13 @@
 fastapi==0.121.0
 uvicorn[standard]==0.38.0
 # 在线刷新行情（可选；不装也能离线运行，使用内置种子缓存）
-# yfinance>=0.2.40
-# akshare>=1.12.0
+# 数据源优先级回退链（见 backend/config.py::SOURCE_PRIORITY）：
+#   A股：tushare(需 token) → akshare(免费免 token) → yfinance(兜底)
+#   美股/港股：yfinance
+# 按需安装即可，代码惰性导入、未安装自动沿回退链降级，绝不影响离线运行。
+# akshare>=1.12.0   # A股 免费行情+估值/市值（无需 token）
+# yfinance>=0.2.40  # 美股/港股 行情+基本面，A股 兜底
+# tushare>=1.2.0    # A股 完整行情+估值+基本面（需 TUSHARE_TOKEN）
 
 # 测试（可选；开发自测用）
 # TestClient 依赖 httpx + starlette（后者由 fastapi 传递引入，一并固化）

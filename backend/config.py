@@ -18,12 +18,25 @@ from . import models  # 延迟 / 轻量导入：models 无循环依赖
 LEVELS = list(models.LEVELS)
 LEVEL_THRESHOLDS = list(models.LEVEL_THRESHOLDS)
 
-# 数据来源优先级标签（用于可追溯展示）
-# 注：当前接入「内置种子数据集」「yfinance」「tushare」三类来源；
-# AkShare / 人工标注 等来源预留接口，待实际接入时再在此登记常量。
+# 数据来源标签（用于可追溯展示）
 SOURCE_SEED = "内置种子数据集"
 SOURCE_YFINANCE = "yfinance"
 SOURCE_TUSHARE = "tushare"
+SOURCE_AKSHARE = "akshare"
+
+# 数据源优先级回退链（按市场 → 数据源优先级，单一事实来源）。
+# refresh_live 据此为每个标的挑选「第一个实际可用」的来源；来源不可用（未安装 /
+# 无 token）自动向后回退，全部不可用则离线优雅失败（保留种子缓存）。
+# - A股：tushare（需 token，行情+估值+基本面最完整）→ akshare（免费免 token，行情+估值/市值）
+#        → yfinance（A股 覆盖差、易限流，仅作兜底）；
+# - 美股/港股：yfinance（行情 + info 基本面）；
+# - 未上市：无实时行情，不参与在线刷新（refresh_live 直接 skip）。
+SOURCE_PRIORITY = {
+    "A股": (SOURCE_TUSHARE, SOURCE_AKSHARE, SOURCE_YFINANCE),
+    "美股": (SOURCE_YFINANCE,),
+    "港股": (SOURCE_YFINANCE,),
+    "未上市": (),
+}
 
 # 权重内容指纹（可追溯增强）：由 5 大策略的权重表确定性派生。
 # 任何权重调整都会使该哈希变化，自动反映到 meta/strategies 接口，

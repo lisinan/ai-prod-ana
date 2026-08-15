@@ -617,3 +617,112 @@ def test_refresh_aborts_after_consecutive_rate_limits():
     finally:
         ingestion._YF_RL_ABORT = old_abort
         conn.close()
+
+
+# ---------------------------------------------------------------------------
+# akshare 数据源（A股 免费免 token 源）+ 数据源优先级回退链
+# ---------------------------------------------------------------------------
+class _FakeAk:
+    """最小化 akshare 模块桩：stock_zh_a_hist 返回乱序日线（验证升序排序），
+    stock_zh_a_spot_em 返回含估值/市值快照的全市场 DataFrame。"""
+
+    def stock_zh_a_hist(self, symbol=None, period=None, start_date=None, end_date=None,
+                        adjust=None):
+        return _FakeDF([
+            {"日期": "2026-07-31", "收盘": 110.0},
+            {"日期": "2026-07-30", "收盘": 100.0},
+        ])
+
+    def stock_zh_a_spot_em(self):
+        # 总市值单位「元」；688012 → 2e9 元 = 20 亿元
+        return _FakeDF([
+            {"代码": "688012", "市盈率-动态": 30.0, "市净率": 3.0, "总市值": 2e9},
+            {"代码": "600570", "市盈率-动态": 20.0, "市净率": 2.0, "总市值": 1e9},
+        ])
+
+
+class _EmptyAk:
+    """全部接口返回空的 akshare 桩（模拟无数据 / 停牌 / 接口失败）。"""
+
+    def stock_zh_a_hist(self, **kwargs):
+        return _FakeDF([])
+
+    def stock_zh_a_spot_em(self):
+        return _FakeDF([])
+
+
+def test_pick_source_priority_chain():
+    """数据源按 config.SOURCE_PRIORITY 回退：A股 tushare→akshare→yfinance；美/港股仅 yfinance。"""
+    ts, ak, yf = object(), object(), object()
+    assert ingestion._pick_source("A股", ts, ak, yf) == "tushare"
+    assert ingestion._pick_source("A股", None, ak, yf) == "akshare"
+    assert ingestion._pick_source("A股", None, None, yf) == "yfinance"
+    assert ingestion._pick_source("A股", None, None, None) is None
+    # 美股/港股只走 yfinance，不受 tushare/akshare 可用性影响
+    assert ingestion._pick_source("美股", ts, ak, yf) == "yfinance"
+    assert ingestion._pick_source("港股", ts, ak, None) is None
+    # 未上市无实时行情，无数据源
+    assert ingestion._pick_source("未上市", ts, ak, yf) is None
+
+
+def test_ak_date_str_handles_date_and_str():
+    """akshare 日期可能是 datetime.date 或 str（YYYYMMDD / YYYY-MM-DD），统一为 YYYY-MM-DD。"""
+    from datetime import date
+    assert ingestion._ak_date_str(date(2026, 7, 31)) == "2026-07-31"
+    assert ingestion._ak_date_str("2026-07-31") == "2026-07-31"
+    assert ingestion._ak_date_str("20260731") == "2026-07-31"
+
+
+def test_source_status_shape():
+    """source_status 返回三种来源的布尔可用性（供 /api/health 展示）。"""
+    s = ingestion.source_status()
+    assert set(s.keys()) == {config.SOURCE_TUSHARE, config.SOURCE_AKSHARE, config.SOURCE_YFINANCE}
+    assert all(isinstance(v, bool) for v in s.values())
+
+
+def test_refresh_a_share_via_akshare_updates_price_and_cap():
+    """A股 走 akshare 路径（tushare 不可用时）：行情（升序收盘→涨跌）+ 估值/市值快照；
+    基本面保留种子值（fund_updated=0）；美股/港股在 yf=None 下优雅失败。"""
+    conn = db.get_conn()
+    try:
+        db.init_db(conn)
+        autoupdate.init_settings(conn)
+        db.init_update_settings(conn)
+        ingestion.rebuild_from_seed(conn)
+        summary = ingestion.refresh_live(conn, yf=None, ts_pro=None, ak=_FakeAk())
+        n_a = _count_by_market("A股")
+        assert summary["updated"] == n_a, f"updated={summary['updated']} 预期 A股 数 {n_a}"
+        assert summary["fund_updated"] == 0  # akshare 路径不刷新基本面（保留种子值）
+        assert summary["skipped"] == _count_unlisted()
+        assert summary["failed"] == _count_by_market("美股") + _count_by_market("港股")
+        row = db.get_by_id(conn, "688012")  # 中微公司（A股）
+        m = json.loads(row["metrics_json"])
+        assert row["data_source"] == f"{config.SOURCE_AKSHARE}(688012)"
+        # 行情：乱序日线被升序排序，110 vs 100 → +10%
+        assert m["price"] == 110.0 and m["change_pct"] == 10.0
+        # 估值 / 市值（元 → 亿元）
+        assert m["pe"] == 30.0 and m["pb"] == 3.0
+        assert m["market_cap"] == 20.0
+    finally:
+        conn.close()
+
+
+def test_refresh_a_share_akshare_empty_preserves_cache():
+    """akshare 无数据时：A股 优雅失败并保留原缓存（data_source / market_cap 不被污染）。"""
+    conn = db.get_conn()
+    try:
+        db.init_db(conn)
+        autoupdate.init_settings(conn)
+        db.init_update_settings(conn)
+        ingestion.rebuild_from_seed(conn)
+        before = {c["id"]: (db.get_by_id(conn, c["id"])["data_source"],
+                            db.get_by_id(conn, c["id"])["market_cap"])
+                  for c in seed_data.build_seed() if c["market"] == "A股"}
+        summary = ingestion.refresh_live(conn, yf=None, ts_pro=None, ak=_EmptyAk())
+        assert summary["updated"] == 0
+        assert summary["fund_updated"] == 0
+        for cid, (src, cap) in before.items():
+            row = db.get_by_id(conn, cid)
+            assert row["data_source"] == src and row["market_cap"] == cap
+    finally:
+        conn.close()
